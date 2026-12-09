@@ -1,0 +1,41 @@
+{
+  "name": "task-force-null-runner",
+  "version": "0.1.0",
+  "description": "TFN Runner - Local squad pairing daemon and `tfn link` CLI for Task Force Null Mission Control",
+  "type": "module",
+  "bin": {
+    "tfn": "./bin/tfn.js"
+  },
+  "scripts": {
+    "link": "node bin/tfn.js link",
+    "test": "node --test src/**/*.test.js",
+    "lint": "eslint . --ext .js"
+  },
+  "keywords": [
+    "task-force-null",
+    "tfn",
+    "mission-control",
+    "pairing",
+    "daemon",
+    "cli"
+  ],
+  "author": "Task Force Null",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ValoLoco/task-force-null-runner.git"
+  },
+  "bugs": {
+    "url": "https://github.com/ValoLoco/task-force-null-runner/issues"
+  },
+  "homepage": "https://github.com/ValoLoco/task-force-null-runner#readme",
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "dependencies": {
+    "commander": "^12.0.0"
+  },
+  "devDependencies": {
+    "eslint": "^9.0.0"
+  }
+}
