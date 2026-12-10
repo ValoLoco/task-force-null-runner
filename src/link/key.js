@@ -40,9 +40,8 @@ export function readKeyLine(stdin) {
 }
 
 function envPairingKey(env) {
-  if (!env || typeof env.TFN_LINK_KEY !== "string") return { set: false, value: "" };
-  if (env.TFN_LINK_KEY.length === 0) return { set: false, value: "" };
-  return { set: true, value: env.TFN_LINK_KEY.trim() };
+  if (!env || typeof env.TFN_LINK_KEY !== "string") return "";
+  return env.TFN_LINK_KEY.trim();
 }
 
 export function missingKeyError() {
@@ -62,8 +61,9 @@ export const KEY_ARGV_HINT =
 
 /**
  * Resolve the pairing key for `tfn-link link`.
- * --key wins, then a non-empty TFN_LINK_KEY, then one stdin line when stdin
- * is not a TTY. A blank --key, a blank env, or a blank stdin line is not a key.
+ * --key wins, then TFN_LINK_KEY, then one stdin line when stdin is not a TTY.
+ * Each value is trimmed. Empty or whitespace-only counts as not provided, so
+ * a blank --key falls through to env and a blank env falls through to stdin.
  * status, stop, help, and version never call this.
  */
 export async function resolvePairingKey({
@@ -83,8 +83,8 @@ export async function resolvePairingKey({
     source = "argv";
   } else {
     const fromEnv = envPairingKey(env);
-    if (fromEnv.set) {
-      key = fromEnv.value;
+    if (fromEnv) {
+      key = fromEnv;
       source = "env";
     } else if (stdin && stdin.isTTY !== true) {
       key = normalizeKeyLine(await readStdin(stdin));

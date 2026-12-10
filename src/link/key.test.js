@@ -60,35 +60,56 @@ test("--key wins over TFN_LINK_KEY and stdin", async () => {
   assert.deepEqual(warnings, [KEY_ARGV_HINT]);
 });
 
-test("a blank --key falls through to TFN_LINK_KEY and does not hint", async () => {
-  const warnings = [];
-  const resolved = await resolvePairingKey({
-    optionKey: "   ",
-    env: { TFN_LINK_KEY: key36 },
-    stdin: { isTTY: false },
-    readStdin: async () => {
-      throw new Error("stdin was read");
-    },
-    warn: (message) => warnings.push(message),
-  });
-  assert.equal(resolved.key, key36);
-  assert.equal(resolved.source, "env");
-  assert.deepEqual(warnings, []);
+test("an empty or whitespace --key falls through to TFN_LINK_KEY", async () => {
+  for (const optionKey of ["", "   ", "\t"]) {
+    const warnings = [];
+    const resolved = await resolvePairingKey({
+      optionKey,
+      env: { TFN_LINK_KEY: `  ${key36}  ` },
+      stdin: { isTTY: false },
+      readStdin: async () => {
+        throw new Error("stdin was read");
+      },
+      warn: (message) => warnings.push(message),
+    });
+    assert.equal(resolved.key, key36, JSON.stringify(optionKey));
+    assert.equal(resolved.source, "env");
+    assert.deepEqual(warnings, []);
+  }
 });
 
-test("TFN_LINK_KEY wins and a set value skips stdin even when it is only whitespace", async () => {
+test("a whitespace-only TFN_LINK_KEY falls through to stdin", async () => {
   let reads = 0;
-  await assert.rejects(
-    () =>
-      resolvePairingKey({
-        env: { TFN_LINK_KEY: "   " },
-        stdin: { isTTY: false },
-        readStdin: async () => {
-          reads += 1;
-          return key36;
-        },
-      }),
-    /TFN_LINK_KEY/
-  );
-  assert.equal(reads, 0);
+  const resolved = await resolvePairingKey({
+    optionKey: "  ",
+    env: { TFN_LINK_KEY: " \t " },
+    stdin: { isTTY: false },
+    readStdin: async () => {
+      reads += 1;
+      return `  ${key24}  \r`;
+    },
+  });
+  assert.equal(reads, 1);
+  assert.equal(resolved.key, key24);
+  assert.equal(resolved.source, "stdin");
+});
+
+test("the trimmed key is what gets used", async () => {
+  const fromEnv = await resolvePairingKey({
+    env: { TFN_LINK_KEY: `\t${key36}\t` },
+    stdin: { isTTY: true },
+  });
+  assert.equal(fromEnv.key, key36);
+  assert.equal(fromEnv.source, "env");
+
+  const warnings = [];
+  const fromArgv = await resolvePairingKey({
+    optionKey: `  ${key24}  `,
+    env: { TFN_LINK_KEY: "   " },
+    stdin: { isTTY: true },
+    warn: (message) => warnings.push(message),
+  });
+  assert.equal(fromArgv.key, key24);
+  assert.equal(fromArgv.source, "argv");
+  assert.deepEqual(warnings, [KEY_ARGV_HINT]);
 });
