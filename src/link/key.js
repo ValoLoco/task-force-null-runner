@@ -47,7 +47,8 @@ function envPairingKey(env) {
 
 export function missingKeyError() {
   const error = new Error(
-    "No pairing key. Set TFN_LINK_KEY or pass the key on stdin (one line).\n" +
+    "No pairing key. Pass --key, set TFN_LINK_KEY, or pass the key on stdin (one line).\n" +
+      "  tfn-link link --key <KEY>\n" +
       "  TFN_LINK_KEY=<KEY> tfn-link link\n" +
       "  printf '%s\\n' \"<KEY>\" | tfn-link link"
   );
@@ -55,11 +56,15 @@ export function missingKeyError() {
   return error;
 }
 
+/** Printed once when the key is taken from --key. The key itself is not included. */
+export const KEY_ARGV_HINT =
+  "hint: set TFN_LINK_KEY instead of --key; command-line keys are visible in the process list";
+
 /**
  * Resolve the pairing key for `tfn-link link`.
- * TFN_LINK_KEY wins and stdin is not read. Otherwise, when stdin is not a
- * TTY, one line is read. --key is only the fallback after those, and warns.
- * A blank env or a blank stdin line is not a key.
+ * --key wins, then a non-empty TFN_LINK_KEY, then one stdin line when stdin
+ * is not a TTY. A blank --key, a blank env, or a blank stdin line is not a key.
+ * status, stop, help, and version never call this.
  */
 export async function resolvePairingKey({
   optionKey = "",
@@ -69,24 +74,22 @@ export async function resolvePairingKey({
   warn = (message) => console.error(message),
 } = {}) {
   const argvKey = typeof optionKey === "string" ? optionKey.trim() : "";
-  if (argvKey) {
-    warn("warning: --key is deprecated. Set TFN_LINK_KEY or pipe the key on stdin.");
-  }
 
   let key = "";
   let source = "";
-  const fromEnv = envPairingKey(env);
-  if (fromEnv.set) {
-    key = fromEnv.value;
-    source = "env";
-  } else if (stdin && stdin.isTTY !== true) {
-    key = normalizeKeyLine(await readStdin(stdin));
-    source = "stdin";
-  }
-
-  if (!key && argvKey) {
+  if (argvKey) {
+    warn(KEY_ARGV_HINT);
     key = argvKey;
     source = "argv";
+  } else {
+    const fromEnv = envPairingKey(env);
+    if (fromEnv.set) {
+      key = fromEnv.value;
+      source = "env";
+    } else if (stdin && stdin.isTTY !== true) {
+      key = normalizeKeyLine(await readStdin(stdin));
+      source = "stdin";
+    }
   }
 
   if (!key) throw missingKeyError();

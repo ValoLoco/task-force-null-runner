@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { Readable } from "node:stream";
 import test from "node:test";
-import { isSitePairingKey, normalizeKeyLine, resolvePairingKey } from "./key.js";
+import { isSitePairingKey, KEY_ARGV_HINT, normalizeKeyLine, resolvePairingKey } from "./key.js";
 
 const key24 = `tfn_${"ab".repeat(12)}`;
 const key36 = `tfn_${"a".repeat(36)}`;
@@ -39,6 +39,41 @@ test("a stdin line without a trailing newline is still the key", async () => {
   const resolved = await resolvePairingKey({ env: {}, stdin });
   assert.equal(resolved.key, key36);
   assert.equal(resolved.source, "stdin");
+});
+
+test("--key wins over TFN_LINK_KEY and stdin", async () => {
+  let reads = 0;
+  const warnings = [];
+  const resolved = await resolvePairingKey({
+    optionKey: `  ${key24}  `,
+    env: { TFN_LINK_KEY: key36 },
+    stdin: { isTTY: false },
+    readStdin: async () => {
+      reads += 1;
+      return "tfn_stdin";
+    },
+    warn: (message) => warnings.push(message),
+  });
+  assert.equal(resolved.key, key24);
+  assert.equal(resolved.source, "argv");
+  assert.equal(reads, 0);
+  assert.deepEqual(warnings, [KEY_ARGV_HINT]);
+});
+
+test("a blank --key falls through to TFN_LINK_KEY and does not hint", async () => {
+  const warnings = [];
+  const resolved = await resolvePairingKey({
+    optionKey: "   ",
+    env: { TFN_LINK_KEY: key36 },
+    stdin: { isTTY: false },
+    readStdin: async () => {
+      throw new Error("stdin was read");
+    },
+    warn: (message) => warnings.push(message),
+  });
+  assert.equal(resolved.key, key36);
+  assert.equal(resolved.source, "env");
+  assert.deepEqual(warnings, []);
 });
 
 test("TFN_LINK_KEY wins and a set value skips stdin even when it is only whitespace", async () => {

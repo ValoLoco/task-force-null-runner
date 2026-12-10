@@ -6,6 +6,7 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { invocationSkipsKey, normalizeArgv, parseArgs, run } from "./cli.js";
+import { KEY_ARGV_HINT } from "./key.js";
 import { linkChildArgs, linkChildEnv, spawnBackground } from "./proc.js";
 
 const repoRoot = path.join(path.dirname(fileURLToPath(import.meta.url)), "../..");
@@ -340,7 +341,7 @@ test("a blank stdin line is not a key", async () => {
   );
 });
 
-test("--key is a deprecated fallback and warns", async () => {
+test("--key is the first source and prints the process-list hint", async () => {
   const warnings = [];
   let seen;
   await run(["--key", siteKey36], {
@@ -353,29 +354,31 @@ test("--key is a deprecated fallback and warns", async () => {
   });
   assert.equal(seen.key, siteKey36);
   assert.equal(seen.keySource, "argv");
-  assert.match(warnings.join("\n"), /deprecated/);
-  assert.match(warnings.join("\n"), /TFN_LINK_KEY/);
-  assert.match(warnings.join("\n"), /stdin/);
+  assert.deepEqual(warnings, [KEY_ARGV_HINT]);
+  assert.equal(warnings.join("\n").includes("deprecated"), false);
   assert.equal(warnings.join("\n").includes(siteKey36), false);
 });
 
-test("TFN_LINK_KEY wins over --key and stdin", async () => {
+test("--key wins over TFN_LINK_KEY and stdin", async () => {
   const warnings = [];
+  let reads = 0;
   let seen;
   await run(["link", "--key", siteKey24], {
     env: { TFN_LINK_KEY: siteKey36 },
     stdin: { isTTY: false },
     readStdin: async () => {
-      throw new Error("stdin was read");
+      reads += 1;
+      return "tfn_from_stdin";
     },
     warn: (message) => warnings.push(message),
     onLink(options) {
       seen = options;
     },
   });
-  assert.equal(seen.key, siteKey36);
-  assert.equal(seen.keySource, "env");
-  assert.match(warnings.join("\n"), /deprecated/);
+  assert.equal(reads, 0);
+  assert.equal(seen.key, siteKey24);
+  assert.equal(seen.keySource, "argv");
+  assert.deepEqual(warnings, [KEY_ARGV_HINT]);
 });
 
 test("a non-site key warns and is still accepted", async () => {
@@ -391,7 +394,9 @@ test("a non-site key warns and is still accepted", async () => {
   });
   assert.equal(seen.key, "tfn_live_abc");
   assert.equal(seen.keySource, "argv");
+  assert.equal(warnings[0], KEY_ARGV_HINT);
   assert.match(warnings.join("\n"), /24 or 36 hex/);
+  assert.equal(warnings.join("\n").includes("deprecated"), false);
   assert.equal(warnings.join("\n").includes("tfn_live_abc"), false);
 });
 
@@ -429,7 +434,7 @@ test("status prints version null when the install VERSION file is missing", () =
   assert.match(result.stdout, /version: null/);
 });
 
-test("link.sh moves --key into TFN_LINK_KEY and does not pass it on argv", () => {
+test("link.sh --key wins, prints the hint, and stays off the node argv", () => {
   const binDir = mkdtempSync(path.join(tmpdir(), "tfn-link-sh-"));
   const record = path.join(binDir, "record");
   writeExe(
@@ -457,8 +462,8 @@ exit 0
     env,
   });
   assert.equal(deprecated.status, 0, deprecated.stderr);
-  assert.match(deprecated.stderr, /deprecated/);
-  assert.match(deprecated.stderr, /TFN_LINK_KEY/);
+  assert.match(deprecated.stderr, /hint: set TFN_LINK_KEY instead of --key; command-line keys are visible in the process list/);
+  assert.doesNotMatch(deprecated.stderr, /deprecated/);
   const argv = readFileSync(`${record}.argv`, "utf8");
   assert.match(argv, /(?:^|\n)link\n/);
   assert.match(argv, /--debug/);
@@ -471,6 +476,8 @@ exit 0
     env: { ...env, TFN_LINK_KEY: "tfn_fromenv" },
   });
   assert.equal(winner.status, 0, winner.stderr);
-  assert.equal(readFileSync(`${record}.key`, "utf8"), "tfn_fromenv");
+  assert.match(winner.stderr, /hint: set TFN_LINK_KEY instead of --key/);
+  assert.equal(readFileSync(`${record}.key`, "utf8"), "tfn_fromflag");
   assert.equal(readFileSync(`${record}.argv`, "utf8").includes("--key"), false);
+  assert.equal(readFileSync(`${record}.argv`, "utf8").includes("tfn_fromflag"), false);
 });

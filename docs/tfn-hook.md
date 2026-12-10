@@ -6,7 +6,7 @@ When `tfn-link` is on `PATH`, `tfn link` should hand off to it. When the main CL
 
 ## What the hook does
 
-In `scripts/tfn`, `link` hands off to this binary. The pairing key is `TFN_LINK_KEY` or one stdin line. `tfn` refuses `--key`, `-k`, and the `=` / attached forms (exit 2) so the key never reaches argv.
+In `scripts/tfn`, `link` hands off to this binary. For `tfn-link link`, the key is `--key` first, then a non-empty `TFN_LINK_KEY`, then one stdin line. `tfn` may still refuse `--key`, `-k`, and the `=` / attached forms (exit 2). `npx github:ValoLoco/task-force-null-runner link --key <KEY>` is accepted by this linker.
 
 What `tfn` executes:
 
@@ -15,7 +15,7 @@ What `tfn` executes:
 - `tfn link stop` runs `tfn-link stop`
 - `tfn link --help`, `-h`, `--version`, and `-V` are forwarded as-is (`tfn-link --help`, and the same for the other three)
 
-`status`, `stop`, `--help`, `-h`, `--version`, and `-V` do not read stdin. A direct `tfn-link link --key <KEY>` still works as a deprecated fallback and prints a warning. The process you start still takes the key from `TFN_LINK_KEY` or stdin. The detached daemon does not inherit `TFN_LINK_KEY`. The parent writes the key as one stdin line, then closes the pipe. The key is not on the child's argv.
+`status`, `stop`, `--help`, `-h`, `--version`, and `-V` do not read stdin. `tfn-link link --key <KEY>` prints `hint: set TFN_LINK_KEY instead of --key; command-line keys are visible in the process list` and does not print a deprecation warning. The detached daemon does not inherit `TFN_LINK_KEY` and does not receive `--key` or the key on argv. The parent writes the resolved key as one stdin line, then closes the pipe.
 
 ```bash
 *)

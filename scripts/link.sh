@@ -22,12 +22,13 @@ Usage: TFN_LINK_KEY=<key> link.sh [options]
        printf '%s\n' <key> | link.sh [options]
        link.sh --key <key> [options]
 
-The pairing key is TFN_LINK_KEY, or one stdin line when that variable is
-empty and stdin is not a terminal. Site keys are tfn_ plus 24 or 36 hex
-digits. --key is a deprecated fallback and is not forwarded on argv.
+The pairing key is --key, then TFN_LINK_KEY, then one stdin line when
+stdin is not a terminal. Site keys are tfn_ plus 24 or 36 hex digits.
+--key is not forwarded on the node argv. The shell prints a hint and
+exports it as TFN_LINK_KEY instead.
 
 Options:
-  -k, --key <key>        Deprecated. Prefer TFN_LINK_KEY or stdin.
+  -k, --key <key>        Pairing key. Wins over TFN_LINK_KEY and stdin.
   -u, --relay-url <url>  Mission Control URL (default: ${DEFAULT_RELAY})
   -t, --toc-url <url>    Local squad URL (default: ${DEFAULT_TOC})
   -d, --debug            Print heartbeat and order logs
@@ -92,12 +93,15 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-# --key stays out of the node argv. TFN_LINK_KEY wins when it is already set.
+# --key stays off the node argv. It wins over an existing TFN_LINK_KEY.
 if [[ -n "$KEY" ]]; then
-  echo "warning: --key is deprecated. Set TFN_LINK_KEY or pipe the key on stdin." >&2
-  if [[ -z "${TFN_LINK_KEY:-}" ]]; then
-    export TFN_LINK_KEY="$KEY"
-  fi
+  KEY="${KEY%"${KEY##*[![:space:]]}"}"
+  KEY="${KEY#"${KEY%%[![:space:]]*}"}"
+  KEY="${KEY%$'\r'}"
+fi
+if [[ -n "$KEY" ]]; then
+  echo "hint: set TFN_LINK_KEY instead of --key; command-line keys are visible in the process list" >&2
+  export TFN_LINK_KEY="$KEY"
 fi
 
 if ! command -v node >/dev/null 2>&1; then

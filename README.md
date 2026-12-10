@@ -6,13 +6,21 @@ The binary is `tfn-link`. The main `tfn` command stays with [ValoLoco/task-force
 
 ## Connect
 
-Copy the pairing key from Mission Control (Settings, Connect Squad). Site keys are `tfn_` plus 24 or 36 hex digits. Pass the key in `TFN_LINK_KEY` or on stdin, not on the linker argv.
+Copy the pairing key from Mission Control (Settings, Connect Squad). Site keys are `tfn_` plus 24 or 36 hex digits. `tfn-link link` checks `--key` first, then a non-empty `TFN_LINK_KEY`, then one stdin line when stdin is not a terminal.
 
 ### Local squad (Linux or macOS)
 
 ```bash
+npx github:ValoLoco/task-force-null-runner link --key 'tfn_<hex>'
+```
+
+Or the environment:
+
+```bash
 TFN_LINK_KEY='tfn_<hex>' npx github:ValoLoco/task-force-null-runner link
 ```
+
+`--key` prints one hint on stderr: `hint: set TFN_LINK_KEY instead of --key; command-line keys are visible in the process list`. The key is not repeated in that line.
 
 Or stdin:
 
@@ -20,7 +28,7 @@ Or stdin:
 printf '%s\n' 'tfn_<hex>' | npx github:ValoLoco/task-force-null-runner link
 ```
 
-Or the site one-liner. `link.sh` accepts `--key`, warns, and moves it into `TFN_LINK_KEY`:
+Or the site one-liner. `link.sh` accepts `--key`, prints the same hint, and exports it as `TFN_LINK_KEY` so the node argv does not contain the key:
 
 ```bash
 curl -fsSL https://task-force-null.buenatura.org/link.sh | bash -s -- --key 'tfn_<hex>'
@@ -75,7 +83,7 @@ TFN_LINK_KEY='tfn_<hex>' tfn-link link
 printf '%s\n' 'tfn_<hex>' | tfn-link link
 ```
 
-`tfn-link link --key <KEY>` still works as a deprecated direct-invocation fallback and prints a warning.
+`tfn-link link --key <KEY>` is the first key source and prints the hint above. The main `tfn` command may still refuse `--key`; `npx ... link --key <KEY>` is the site one-liner path and keeps working.
 
 ## What it does
 
@@ -125,7 +133,7 @@ tfn-link stop
 
 | Variable | Role |
 | --- | --- |
-| `TFN_LINK_KEY` | Pairing key for the process you start. Wins over stdin and over deprecated `--key`. The detached daemon does not inherit it. The parent writes the key on that child's stdin and closes the pipe. |
+| `TFN_LINK_KEY` | Pairing key for the process you start, after `--key` and before stdin. The detached daemon does not inherit it. The parent writes the resolved key on that child's stdin and closes the pipe. The key is not on the child's argv. |
 | `TFN_LINK_HOME` | Pid, status, and log directory. Default `~/.tfn-link`. |
 | `TFN_RUNNER_DIR` | Checkout used by `scripts/link.sh` instead of `npx`. |
 | `TFN_NO_BROWSER` | Set to `1` when this linker starts `tfn toc --web`. |

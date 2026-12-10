@@ -14,7 +14,7 @@ const NO_KEY_FLAGS = new Set(["--help", "-h", "--version", "-V"]);
  * The main `tfn` CLI runs `tfn-link link [flags...]`.
  * `tfn link status` and `tfn link stop` arrive as `status` and `stop`.
  * `--help`, `-h`, `--version`, and `-V` are forwarded as-is.
- * A direct `tfn-link --key ...` still selects link. That flag is deprecated.
+ * A direct `tfn-link --key ...` still selects link.
  */
 export function normalizeArgv(argv) {
   if (!argv.length) return argv;
@@ -48,10 +48,10 @@ export function buildProgram(handlers = {}, { overrideExit = false } = {}) {
 
   program
     .command("link")
-    .description("Pair this machine with Mission Control. The key comes from TFN_LINK_KEY or stdin.")
+    .description("Pair this machine with Mission Control. Key order: --key, then TFN_LINK_KEY, then one stdin line.")
     .option(
       "-k, --key <key>",
-      "Deprecated. Pairing key on the command line. Prefer TFN_LINK_KEY or stdin. Site keys are tfn_ plus 24 or 36 hex digits."
+      "Pairing key. Checked before TFN_LINK_KEY and stdin. Site keys are tfn_ plus 24 or 36 hex digits."
     )
     .option("-u, --relay-url <url>", "Mission Control URL", "https://task-force-null.buenatura.org")
     .option("-t, --toc-url <url>", "Local squad URL", "http://127.0.0.1:8765")
