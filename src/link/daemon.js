@@ -1,226 +1,316 @@
-import { spawn, execSync } from "child_process";
-import { fileURLToPath } from "url";
-import { dirname, resolve } from "path";
+import { watch, statSync } from "fs";
+import path from "path";
+import { nextDelay, waitSeconds, HEARTBEAT_MS, FAST_MS } from "./backoff.js";
+import {
+  PairingError,
+  invalidKeyMessage,
+  unreachableMessage,
+  chatDownMessage,
+  isNetworkError,
+  isTimeoutError,
+} from "./errors.js";
+import { ensureLocalSquad, findMainCli } from "./toc.js";
+import { writeStatus, logPath } from "./proc.js";
+import { RUNNER_VERSION, readInstallVersion, tfnRootFromCli } from "./version.js";
+import { BRAIN_DEBOUNCE_MS, collectBrainFiles, memoryAnswer } from "./files.js";
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = dirname(__filename);
+function stripSlash(url) {
+  return String(url || "").replace(/\/$/, "");
+}
+
+function activeMission(state) {
+  if (!state || typeof state !== "object") return "";
+  if (typeof state.mission === "string" && state.mission) return state.mission;
+  if (typeof state.active_mission === "string" && state.active_mission) return state.active_mission;
+  if (Array.isArray(state.missions)) {
+    const active = state.missions.find((item) => item && (item.active || item.status === "active"));
+    if (active?.slug) return String(active.slug);
+    if (active?.name) return String(active.name);
+  }
+  return "";
+}
+
+function ordersFromBody(body) {
+  if (Array.isArray(body)) return body;
+  if (body && Array.isArray(body.orders)) return body.orders;
+  return [];
+}
+
+function combineSignals(signals) {
+  const controller = new AbortController();
+  for (const signal of signals) {
+    if (!signal) continue;
+    if (signal.aborted) {
+      controller.abort(signal.reason);
+      return controller.signal;
+    }
+    signal.addEventListener("abort", () => controller.abort(signal.reason), { once: true });
+  }
+  return controller.signal;
+}
 
 export class PairingDaemon {
-  constructor({ pairingKey, relayUrl, tocUrl, debug = false }) {
+  constructor({
+    pairingKey,
+    relayUrl,
+    tocUrl,
+    debug = false,
+    longPoll = "auto",
+    fetchImpl = globalThis.fetch,
+    homeDir = null,
+    findCli,
+    spawnImpl,
+    sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+    tocAttempts,
+    probeMs = 400,
+    installVersion,
+    tfnRoot = null,
+    brainDebounceMs = BRAIN_DEBOUNCE_MS,
+    schedule = setTimeout,
+    clearSchedule = clearTimeout,
+  } = {}) {
     this.pairingKey = pairingKey;
-    this.relayUrl = relayUrl.replace(/\/$/, "");
-    this.tocUrl = tocUrl.replace(/\/$/, "");
+    this.relayUrl = stripSlash(relayUrl);
+    this.tocUrl = stripSlash(tocUrl);
     this.debug = debug;
+    this.longPoll = longPoll;
+    this.longPollSupported = longPoll === true ? true : longPoll === false ? false : null;
+    this.fetchImpl = fetchImpl;
+    this.homeDir = homeDir;
+    this.findCli = findCli;
+    this.spawnImpl = spawnImpl;
+    this.sleep = sleep;
+    this.tocAttempts = tocAttempts;
+    this.probeMs = probeMs;
+    this.installVersion = installVersion;
+    this.tfnRoot = tfnRoot;
+    this._tfnRootResolved = false;
+    this._resolvedTfnRoot = null;
     this.running = false;
-    this.tocProcess = null;
-    this.pollInterval = null;
-    this.reconnectDelay = 3000;
-    this.maxReconnectDelay = 60000;
-    this.lastOrderIds = new Set();
+    this.fatal = false;
+    this.orderDelay = FAST_MS;
+    this.memoryDelay = FAST_MS;
+    this.brainDebounceMs = brainDebounceMs;
+    this.schedule = schedule;
+    this.clearSchedule = clearSchedule;
+    this.seen = new Set();
+    this.lastState = null;
+    this.lastHeartbeatAt = null;
+    this.tocChild = null;
+    this.spawnedToc = false;
+    this.heartbeatTimer = null;
+    this.brainTimer = null;
+    this.brainWatchers = [];
+    this.memoryAbort = new AbortController();
   }
 
   log(...args) {
-    if (this.debug) console.log("[tfn:link]", new Date().toISOString(), ...args);
+    if (this.debug) console.log("[tfn-link]", new Date().toISOString(), ...args);
   }
 
-  error(...args) {
-    console.error("[tfn:link:error]", new Date().toISOString(), ...args);
+  info(...args) {
+    console.log("[tfn-link]", ...args);
   }
 
-  async start() {
-    this.running = true;
-    this.setupSignalHandlers();
-
-    this.log("Starting TFN pairing daemon");
-    this.log(`Pairing key: ${this.pairingKey}`);
-    this.log(`Relay URL: ${this.relayUrl}`);
-    this.log(`TOC URL: ${this.tocUrl}`);
-
-    await this.ensureTocRunning();
-    this.startPolling();
-  }
-
-  setupSignalHandlers() {
-    const shutdown = async (signal) => {
-      this.log(`${signal} received, shutting down...`);
-      this.running = false;
-      await this.stop();
-      process.exit(0);
-    };
-
-    process.on("SIGINT", () => shutdown("SIGINT"));
-    process.on("SIGTERM", () => shutdown("SIGTERM"));
-  }
-
-  async ensureTocRunning() {
-    try {
-      const response = await fetch(`${this.tocUrl}/api/state`, { signal: AbortSignal.timeout(2000) });
-      if (response.ok) {
-        this.log("TOC already running");
-        return;
-      }
-    } catch {
-      // TOC not running, will start it
-    }
-
-    this.log("Starting local TOC (tfn toc --web)...");
-    this.tocProcess = spawn("tfn", ["toc", "--web"], {
-      detached: true,
-      stdio: ["ignore", "pipe", "pipe"],
-      env: { ...process.env, TFN_NO_BROWSER: "1" },
+  publish(patch) {
+    const dir = this.homeDir || process.env.TFN_LINK_HOME;
+    if (!dir) return null;
+    return writeStatus(dir, {
+      pid: process.pid,
+      relayUrl: this.relayUrl,
+      tocUrl: this.tocUrl,
+      log: logPath(dir),
+      spawnedToc: this.spawnedToc,
+      tocPid: this.tocChild?.pid || null,
+      version: this.resolveInstallVersion(),
+      runnerVersion: RUNNER_VERSION,
+      ...patch,
     });
+  }
 
-    this.tocProcess.stdout?.on("data", (data) => this.log("TOC:", data.toString().trim()));
-    this.tocProcess.stderr?.on("data", (data) => this.error("TOC:", data.toString().trim()));
-
-    // Wait for TOC to be ready
-    for (let i = 0; i < 30; i++) {
-      try {
-        const response = await fetch(`${this.tocUrl}/api/state`, { signal: AbortSignal.timeout(1000) });
-        if (response.ok) {
-          this.log("TOC started successfully");
-          return;
-        }
-      } catch {
-        // Wait and retry
-      }
-      await new Promise((r) => setTimeout(r, 1000));
+  resolveTfnRoot() {
+    if (this._tfnRootResolved) return this._resolvedTfnRoot;
+    this._tfnRootResolved = true;
+    if (this.tfnRoot) {
+      this._resolvedTfnRoot = this.tfnRoot;
+      return this._resolvedTfnRoot;
     }
-
-    throw new Error("TOC failed to start within 30 seconds");
-  }
-
-  startPolling() {
-    this.log("Starting 3s polling loop");
-    this.pollLoop();
-  }
-
-  async pollLoop() {
-    while (this.running) {
-      try {
-        await this.pollOnce();
-        this.reconnectDelay = 3000; // Reset on success
-      } catch (err) {
-        this.error("Poll error:", err.message);
-        this.log(`Reconnecting in ${this.reconnectDelay / 1000}s...`);
-        await new Promise((r) => setTimeout(r, this.reconnectDelay));
-        this.reconnectDelay = Math.min(this.reconnectDelay * 2, this.maxReconnectDelay);
-      }
-
-      if (this.running) {
-        await new Promise((r) => setTimeout(r, 3000));
-      }
-    }
-  }
-
-  async pollOnce() {
-    // 1. Fetch local state from TOC
-    let state;
     try {
-      const response = await fetch(`${this.tocUrl}/api/state`, {
+      const find = this.findCli || findMainCli;
+      this._resolvedTfnRoot = tfnRootFromCli(find());
+    } catch {
+      this._resolvedTfnRoot = null;
+    }
+    return this._resolvedTfnRoot;
+  }
+
+  resolveInstallVersion() {
+    if (this.installVersion !== undefined) return this.installVersion;
+    return readInstallVersion(this.resolveTfnRoot());
+  }
+
+  /**
+   * Body for POST /api/v1/cloud/squad/push.
+   * The bearer token on that call is what makes the site update squad_configs.
+   * `version` is the linked install VERSION file, or null when it is missing.
+   * `state` is omitted when the local squad did not answer, so a dead TOC
+   * still refreshes last_heartbeat and does not wipe last_state.
+   */
+  buildHeartbeat(state) {
+    const payload = {
+      timestamp: Date.now(),
+      version: this.resolveInstallVersion(),
+      runner_version: RUNNER_VERSION,
+      heartbeat: true,
+    };
+    if (state && typeof state === "object") payload.state = state;
+    return payload;
+  }
+
+  async readState() {
+    let response;
+    try {
+      response = await this.fetchImpl(`${this.tocUrl}/api/state`, {
         signal: AbortSignal.timeout(5000),
       });
-      if (!response.ok) throw new Error(`TOC state fetch failed: ${response.status}`);
-      state = await response.json();
-    } catch (err) {
-      throw new Error(`Failed to fetch TOC state: ${err.message}`);
+    } catch (error) {
+      if (isNetworkError(error)) {
+        throw new PairingError(
+          "toc_down",
+          `Local squad is not running at ${this.tocUrl}. Start it with "tfn toc --web", or point --toc-url at your Grok Bot.`
+        );
+      }
+      throw error;
     }
+    if (!response.ok) {
+      throw new PairingError(
+        "toc_down",
+        `Local squad state at ${this.tocUrl}/api/state returned HTTP ${response.status}.`
+      );
+    }
+    const state = await response.json();
+    this.lastState = state;
+    return state;
+  }
 
-    // 2. Push state to relay
+  async pushState(state) {
+    let response;
     try {
-      const pushResponse = await fetch(`${this.relayUrl}/api/v1/cloud/squad/push`, {
+      response = await this.fetchImpl(`${this.relayUrl}/api/v1/cloud/squad/push`, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
           Authorization: `Bearer ${this.pairingKey}`,
         },
-        body: JSON.stringify({
-          state,
-          timestamp: Date.now(),
-          version: "1.0",
-        }),
-        signal: AbortSignal.timeout(10000),
+        body: JSON.stringify(this.buildHeartbeat(state)),
+        signal: AbortSignal.timeout(10_000),
       });
-
-      if (!pushResponse.ok) {
-        const err = await pushResponse.text();
-        throw new Error(`Push failed: ${pushResponse.status} ${err}`);
+    } catch (error) {
+      if (isNetworkError(error)) {
+        throw new PairingError("unreachable", unreachableMessage(this.relayUrl));
       }
-
-      const pushResult = await pushResponse.json();
-      this.log("State pushed:", pushResult.pending_orders_count, "pending orders");
-    } catch (err) {
-      throw new Error(`Failed to push state: ${err.message}`);
+      throw error;
     }
-
-    // 3. Poll for orders
-    try {
-      const ordersResponse = await fetch(
-        `${this.relayUrl}/api/v1/cloud/squad/orders?limit=10`,
-        {
-          headers: {
-            Authorization: `Bearer ${this.pairingKey}`,
-          },
-          signal: AbortSignal.timeout(10000),
-        }
+    if (response.status === 401 || response.status === 403) {
+      throw new PairingError("invalid_key", invalidKeyMessage(response.status));
+    }
+    if (!response.ok) {
+      throw new PairingError(
+        "unreachable",
+        `Mission Control at ${this.relayUrl} returned HTTP ${response.status}. Try again in a moment.`
       );
-
-      if (!ordersResponse.ok) {
-        const err = await ordersResponse.text();
-        throw new Error(`Orders fetch failed: ${ordersResponse.status} ${err}`);
-      }
-
-      const { orders } = await ordersResponse.json();
-
-      // 4. Execute each order
-      for (const order of orders) {
-        if (this.lastOrderIds.has(order.id)) continue;
-        this.lastOrderIds.add(order.id);
-
-        this.log("Executing order:", order.id, order.directive);
-        await this.executeOrder(order);
-      }
-    } catch (err) {
-      throw new Error(`Failed to poll orders: ${err.message}`);
     }
+    this.lastHeartbeatAt = new Date().toISOString();
+    const body = await response.json().catch(() => ({}));
+    this.log("heartbeat ok", body.pending_orders_count ?? "");
+    return body;
   }
 
-  async executeOrder(order) {
+  async requestOrders({ wait }) {
+    const params = new URLSearchParams({ limit: "10" });
+    const seconds = waitSeconds(this.orderDelay);
+    if (wait) params.set("wait", String(seconds));
+    const timeoutMs = wait ? (seconds + 5) * 1000 : 10_000;
+    const started = Date.now();
+    let response;
     try {
-      // Forward to local TOC chat endpoint
-      const chatResponse = await fetch(`${this.tocUrl}/api/chat`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ message: order.directive }),
-        signal: AbortSignal.timeout(30000),
+      response = await this.fetchImpl(`${this.relayUrl}/api/v1/cloud/squad/orders?${params}`, {
+        headers: { Authorization: `Bearer ${this.pairingKey}` },
+        signal: AbortSignal.timeout(timeoutMs),
       });
-
-      let result;
-      if (chatResponse.ok) {
-        result = await chatResponse.json();
-      } else {
-        const errText = await chatResponse.text();
-        result = { error: `TOC chat failed: ${chatResponse.status} ${errText}` };
+    } catch (error) {
+      if (wait && isTimeoutError(error)) {
+        this.longPollSupported = true;
+        return { orders: [], held: true, status: 0 };
       }
-
-      // Report result back to relay
-      await this.reportResult(order.id, result);
-    } catch (err) {
-      await this.reportResult(order.id, { error: err.message });
+      if (isNetworkError(error)) {
+        throw new PairingError("unreachable", unreachableMessage(this.relayUrl));
+      }
+      throw error;
     }
+
+    if (response.status === 401 || response.status === 403) {
+      throw new PairingError("invalid_key", invalidKeyMessage(response.status));
+    }
+    if ((response.status === 400 || response.status === 422) && wait) {
+      await response.text().catch(() => "");
+      return { orders: [], held: false, status: response.status, rejectedWait: true };
+    }
+    if (!response.ok) {
+      throw new PairingError(
+        "unreachable",
+        `Mission Control at ${this.relayUrl} returned HTTP ${response.status}. Try again in a moment.`
+      );
+    }
+
+    const body = await response.json().catch(() => ({}));
+    const orders = ordersFromBody(body);
+    const elapsed = Date.now() - started;
+    let held = false;
+    if (wait && this.longPoll !== false) {
+      if (body && (body.long_poll === true || body.wait === true)) {
+        this.longPollSupported = true;
+        held = orders.length === 0 ? elapsed >= this.probeMs : true;
+      } else if (body && (body.long_poll === false || body.wait === false)) {
+        this.longPollSupported = false;
+        held = false;
+      } else if (this.longPoll === "auto" && orders.length === 0 && elapsed < this.probeMs && seconds >= 1) {
+        this.longPollSupported = false;
+        held = false;
+      } else if (elapsed >= this.probeMs) {
+        this.longPollSupported = true;
+        held = true;
+      }
+    }
+    return { orders, held, status: response.status };
+  }
+
+  async pullOrders() {
+    const preferWait = this.longPoll !== false && this.longPollSupported !== false;
+    if (!preferWait) {
+      const plain = await this.requestOrders({ wait: false });
+      return { ...plain, held: false };
+    }
+    const first = await this.requestOrders({ wait: true });
+    if (first.rejectedWait) {
+      this.longPollSupported = false;
+      this.log("server rejected ?wait=, using plain polling");
+      const plain = await this.requestOrders({ wait: false });
+      return { ...plain, held: false };
+    }
+    return first;
   }
 
   async reportResult(orderId, result) {
     const status = result.error ? "failed" : "executed";
     const payload = {
       status,
-      ...(result.reply && { reply: result.reply }),
-      ...(result.error && { error: result.error }),
+      ...(result.reply ? { reply: result.reply } : {}),
+      ...(result.error ? { error: result.error } : {}),
     };
-
     try {
-      const response = await fetch(
-        `${this.relayUrl}/api/v1/cloud/squad/orders/${orderId}/result`,
+      const response = await this.fetchImpl(
+        `${this.relayUrl}/api/v1/cloud/squad/orders/${encodeURIComponent(orderId)}/result`,
         {
           method: "POST",
           headers: {
@@ -228,41 +318,451 @@ export class PairingDaemon {
             Authorization: `Bearer ${this.pairingKey}`,
           },
           body: JSON.stringify(payload),
-          signal: AbortSignal.timeout(10000),
+          signal: AbortSignal.timeout(10_000),
         }
       );
-
-      if (!response.ok) {
-        const err = await response.text();
-        this.error(`Result report failed: ${response.status} ${err}`);
-      } else {
-        this.log(`Order ${orderId} reported as ${status}`);
+      if (response.status === 401 || response.status === 403) {
+        throw new PairingError("invalid_key", invalidKeyMessage(response.status));
       }
-    } catch (err) {
-      this.error(`Failed to report result: ${err.message}`);
+      if (!response.ok) {
+        this.log(`result report HTTP ${response.status}`);
+        return false;
+      }
+      return true;
+    } catch (error) {
+      if (error instanceof PairingError) throw error;
+      this.log("result report failed", error.message);
+      return false;
+    }
+  }
+
+  async executeOrder(order) {
+    const directive = order.directive || order.text || order.message || "";
+    const mission = order.mission || order.slug || activeMission(this.lastState);
+    const body = {
+      message: directive,
+      text: directive,
+      ...(mission ? { mission, sender: "user" } : {}),
+    };
+
+    let response;
+    try {
+      response = await this.fetchImpl(`${this.tocUrl}/api/chat`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(30_000),
+      });
+    } catch (error) {
+      if (isNetworkError(error)) {
+        const down = new PairingError("chat_down", chatDownMessage(this.tocUrl));
+        await this.reportResult(order.id, { error: down.message });
+        throw down;
+      }
+      throw error;
+    }
+
+    if (response.status === 404) {
+      const down = new PairingError("chat_down", chatDownMessage(this.tocUrl));
+      await this.reportResult(order.id, { error: down.message });
+      throw down;
+    }
+
+    let result;
+    if (response.ok) {
+      result = await response.json().catch(() => ({}));
+    } else {
+      const errText = await response.text().catch(() => "");
+      result = { error: `Local squad chat returned HTTP ${response.status} ${errText}`.trim() };
+    }
+
+    const reply = result.reply || result.text || result.content || "";
+    const reported = {
+      ...(reply ? { reply } : {}),
+      ...(result.error ? { error: result.error } : {}),
+    };
+    if (!reported.reply && !reported.error) reported.reply = reply || "ok";
+    const ok = await this.reportResult(order.id, reported);
+    if (ok && !reported.error) this.remember(order.id);
+    return { id: order.id, ...reported, reported: ok };
+  }
+
+  remember(id) {
+    this.seen.add(id);
+    if (this.seen.size > 500) {
+      const first = this.seen.values().next().value;
+      this.seen.delete(first);
+    }
+  }
+
+  /**
+   * One push, one pull, and every new order.
+   * Used by the run loop and by tests with a mocked server.
+   */
+  async tick() {
+    const state = await this.readStateForHeartbeat();
+    await this.pushState(state);
+    const pulled = await this.pullOrders();
+    const results = [];
+    let activity = false;
+    for (const order of pulled.orders) {
+      if (!order || order.id == null) continue;
+      if (order.status && order.status !== "pending") continue;
+      if (this.seen.has(order.id)) continue;
+      this.log("order", order.id);
+      const result = await this.executeOrder(order);
+      results.push(result);
+      activity = true;
+    }
+    const held = Boolean(pulled.held) && this.longPollSupported === true;
+    this.orderDelay = nextDelay({
+      previous: this.orderDelay,
+      hadActivity: activity,
+      errored: false,
+      succeeded: true,
+      held,
+    });
+    return {
+      results,
+      activity,
+      held,
+      sleepMs: held ? 0 : this.orderDelay,
+      orderDelay: this.orderDelay,
+      longPollSupported: this.longPollSupported,
+    };
+  }
+
+  noteError(error) {
+    const message = error instanceof Error ? error.message : String(error);
+    const fatal = error instanceof PairingError && error.code === "invalid_key";
+    if (fatal) this.fatal = true;
+    this.publish({
+      phase: fatal ? "error" : "connected",
+      connected: this.lastHeartbeatAt != null && !fatal,
+      lastError: message,
+      lastHeartbeatAt: this.lastHeartbeatAt,
+    });
+    console.error(message);
+  }
+
+  installSignals() {
+    const shutdown = async (signal) => {
+      this.log(`${signal} received`);
+      await this.stop();
+      process.exit(0);
+    };
+    process.once("SIGINT", () => {
+      shutdown("SIGINT");
+    });
+    process.once("SIGTERM", () => {
+      shutdown("SIGTERM");
+    });
+  }
+
+  async ensureLocal() {
+    const result = await ensureLocalSquad({
+      tocUrl: this.tocUrl,
+      fetchImpl: this.fetchImpl,
+      findCli: this.findCli,
+      spawnImpl: this.spawnImpl,
+      sleep: this.sleep,
+      attempts: this.tocAttempts,
+      log: (...args) => this.info(...args),
+    });
+    this.spawnedToc = result.spawned;
+    this.tocChild = result.child;
+    return result;
+  }
+
+  async startForeground() {
+    this.running = true;
+    this.installSignals();
+    this.publish({ phase: "starting", connected: false, lastError: null, startedAt: new Date().toISOString() });
+    try {
+      await this.ensureLocal();
+      await this.heartbeat();
+    } catch (error) {
+      this.publish({
+        phase: "error",
+        connected: false,
+        lastError: error.message,
+      });
+      throw error;
+    }
+
+    this.publish({
+      phase: "connected",
+      connected: true,
+      lastError: null,
+      lastHeartbeatAt: this.lastHeartbeatAt,
+    });
+    this.info(`Connected. Heartbeat every ${HEARTBEAT_MS / 1000}s. Orders use ${this.longPoll === false ? "plain polling" : "long-poll when the server supports ?wait="}.`);
+
+    this.heartbeatTimer = setInterval(() => {
+      return this.heartbeat().catch((error) => {
+        this.noteError(error);
+        if (error instanceof PairingError && error.code === "invalid_key") {
+          this.running = false;
+        }
+      });
+    }, HEARTBEAT_MS);
+    if (typeof this.heartbeatTimer.unref === "function") this.heartbeatTimer.unref();
+
+    const brainReady = this.pushBrain().catch((error) => this.noteBrainError(error));
+    this.startBrainWatch();
+    const memoryLoop = this.runMemoryLoop();
+
+    while (this.running) {
+      let held = false;
+      try {
+        const cycle = await this.pullAndExecute();
+        held = cycle.held;
+        this.publish({
+          phase: "connected",
+          connected: true,
+          lastError: null,
+          lastHeartbeatAt: this.lastHeartbeatAt,
+          orderDelayMs: this.orderDelay,
+        });
+      } catch (error) {
+        this.orderDelay = nextDelay({ previous: this.orderDelay, errored: true });
+        this.noteError(error);
+        if (error instanceof PairingError && error.code === "invalid_key") {
+          this.running = false;
+          break;
+        }
+      }
+      if (!this.running) break;
+      if (!held) await this.sleep(this.orderDelay);
+    }
+    await this.stop();
+    await memoryLoop;
+    await brainReady;
+  }
+
+  async readStateForHeartbeat() {
+    try {
+      return await this.readState();
+    } catch (error) {
+      this.log("local state unavailable", error instanceof Error ? error.message : error);
+      return undefined;
+    }
+  }
+
+  async heartbeat() {
+    const state = await this.readStateForHeartbeat();
+    await this.pushState(state);
+    this.publish({
+      phase: "connected",
+      connected: true,
+      lastHeartbeatAt: this.lastHeartbeatAt,
+      lastError: null,
+    });
+  }
+
+  async pullAndExecute() {
+    const pulled = await this.pullOrders();
+    let activity = false;
+    for (const order of pulled.orders) {
+      if (!order || order.id == null) continue;
+      if (order.status && order.status !== "pending") continue;
+      if (this.seen.has(order.id)) continue;
+      await this.executeOrder(order);
+      activity = true;
+    }
+    const held = Boolean(pulled.held) && this.longPollSupported === true;
+    this.orderDelay = nextDelay({
+      previous: this.orderDelay,
+      hadActivity: activity,
+      errored: false,
+      succeeded: true,
+      held,
+    });
+    return { held, activity };
+  }
+
+  noteBrainError(error) {
+    if (error instanceof PairingError && error.code === "invalid_key") {
+      this.running = false;
+      this.noteError(error);
+      return;
+    }
+    this.log("brain push failed", error instanceof Error ? error.message : error);
+  }
+
+  /** Full allowlisted set, once at startup and again after a debounced change. */
+  async pushBrain() {
+    const root = this.resolveTfnRoot();
+    if (!root) return { skipped: true };
+    const files = collectBrainFiles(root);
+    const response = await this.fetchImpl(`${this.relayUrl}/api/v1/cloud/squad/brain`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${this.pairingKey}`,
+      },
+      body: JSON.stringify({ files, prune: true }),
+      signal: AbortSignal.timeout(20_000),
+    });
+    if (response.status === 401 || response.status === 403) {
+      throw new PairingError("invalid_key", invalidKeyMessage(response.status));
+    }
+    if (!response.ok) {
+      throw new PairingError("unreachable", unreachableMessage(this.relayUrl));
+    }
+    return response.json().catch(() => ({}));
+  }
+
+  scheduleBrainPush() {
+    if (this.brainTimer) this.clearSchedule(this.brainTimer);
+    this.brainTimer = this.schedule(() => {
+      this.brainTimer = null;
+      this.brainPushPromise = this.pushBrain().catch((error) => this.noteBrainError(error));
+    }, this.brainDebounceMs);
+    if (this.brainTimer && typeof this.brainTimer.unref === "function") this.brainTimer.unref();
+  }
+
+  startBrainWatch() {
+    const root = this.resolveTfnRoot();
+    if (!root) return;
+    for (const name of ["brain", "missions"]) {
+      const dir = path.join(root, name);
+      try {
+        if (!statSync(dir).isDirectory()) continue;
+        const watcher = watch(dir, { recursive: true }, () => this.scheduleBrainPush());
+        if (typeof watcher.unref === "function") watcher.unref();
+        this.brainWatchers.push(watcher);
+      } catch {
+        // The directory may not exist yet. The startup push still runs.
+      }
+    }
+  }
+
+  async runMemoryLoop() {
+    while (this.running) {
+      let held = false;
+      try {
+        const cycle = await this.pullMemoryOnce();
+        held = cycle.held;
+      } catch (error) {
+        if (!this.running) break;
+        this.noteError(error);
+        if (error instanceof PairingError && error.code === "invalid_key") {
+          this.running = false;
+          break;
+        }
+      }
+      if (!this.running) break;
+      if (!held) await this.sleep(this.memoryDelay);
+    }
+  }
+
+  async pullMemoryOnce() {
+    try {
+      const cycle = await this.pullMemory();
+      this.memoryDelay = nextDelay({
+        previous: this.memoryDelay,
+        hadActivity: cycle.activity,
+        errored: false,
+        succeeded: true,
+        held: cycle.held,
+      });
+      return cycle;
+    } catch (error) {
+      this.memoryDelay = nextDelay({ previous: this.memoryDelay, errored: true });
+      throw error;
+    }
+  }
+
+  async pullMemory() {
+    const seconds = waitSeconds();
+    const url = `${this.relayUrl}/api/v1/cloud/squad/memory?wait=${seconds}`;
+    const started = Date.now();
+    let response;
+    try {
+      response = await this.fetchImpl(url, {
+        headers: { Authorization: `Bearer ${this.pairingKey}` },
+        signal: combineSignals([
+          AbortSignal.timeout((seconds + 5) * 1000),
+          this.memoryAbort.signal,
+        ]),
+      });
+    } catch (error) {
+      if (!this.running && this.memoryAbort.signal.aborted) {
+        return { held: false, activity: false };
+      }
+      if (isTimeoutError(error)) return { held: true, activity: false };
+      if (isNetworkError(error)) throw new PairingError("unreachable", unreachableMessage(this.relayUrl));
+      throw error;
+    }
+    if (response.status === 401 || response.status === 403) {
+      throw new PairingError("invalid_key", invalidKeyMessage(response.status));
+    }
+    if (!response.ok) {
+      throw new PairingError("unreachable", unreachableMessage(this.relayUrl));
+    }
+    const body = await response.json().catch(() => ({}));
+    const reads = body && Array.isArray(body.reads) ? body.reads : [];
+    let activity = false;
+    for (const read of reads) {
+      if (!read || typeof read.id !== "string" || !read.id) continue;
+      const answer = memoryAnswer(this.resolveTfnRoot(), read);
+      await this.postMemoryAnswer(read.id, answer);
+      activity = true;
+    }
+    const elapsed = Date.now() - started;
+    const held = reads.length === 0 ? elapsed >= this.probeMs : false;
+    return { held, activity };
+  }
+
+  async postMemoryAnswer(id, answer) {
+    const response = await this.fetchImpl(
+      `${this.relayUrl}/api/v1/cloud/squad/memory/${encodeURIComponent(id)}`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${this.pairingKey}`,
+        },
+        body: JSON.stringify(answer),
+        signal: AbortSignal.timeout(20_000),
+      },
+    );
+    if (response.status === 401 || response.status === 403) {
+      throw new PairingError("invalid_key", invalidKeyMessage(response.status));
+    }
+    if (response.status === 404) {
+      this.log("memory read is not waiting", id);
+      return;
+    }
+    if (!response.ok) {
+      throw new PairingError("unreachable", unreachableMessage(this.relayUrl));
     }
   }
 
   async stop() {
     this.running = false;
-
-    if (this.pollInterval) {
-      clearInterval(this.pollInterval);
-    }
-
-    if (this.tocProcess) {
-      this.log("Stopping TOC process...");
-      this.tocProcess.kill("SIGTERM");
+    if (this.heartbeatTimer) clearInterval(this.heartbeatTimer);
+    this.heartbeatTimer = null;
+    if (this.brainTimer) this.clearSchedule(this.brainTimer);
+    this.brainTimer = null;
+    for (const watcher of this.brainWatchers) {
       try {
-        await new Promise((resolve, reject) => {
-          this.tocProcess.on("exit", resolve);
-          setTimeout(() => reject(new Error("TOC shutdown timeout")), 5000);
-        });
+        watcher.close();
       } catch {
-        this.tocProcess.kill("SIGKILL");
+        // The watch may already be closed.
       }
     }
-
-    this.log("Daemon stopped");
+    this.brainWatchers = [];
+    if (this.memoryAbort && !this.memoryAbort.signal.aborted) this.memoryAbort.abort();
+    if (this.spawnedToc && this.tocChild && typeof this.tocChild.kill === "function") {
+      try {
+        this.tocChild.kill("SIGTERM");
+      } catch {
+        // The squad process may already have exited.
+      }
+    }
+    this.publish({ phase: this.fatal ? "error" : "stopped", connected: false });
+    this.log("stopped");
   }
 }
