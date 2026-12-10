@@ -15,7 +15,7 @@ What `tfn` executes:
 - `tfn link stop` runs `tfn-link stop`
 - `tfn link --help`, `-h`, `--version`, and `-V` are forwarded as-is (`tfn-link --help`, and the same for the other three)
 
-`status`, `stop`, `--help`, `-h`, `--version`, and `-V` do not read stdin. A direct `tfn-link link --key <KEY>` still works as a deprecated fallback and prints a warning. The background daemon is spawned with `TFN_LINK_KEY` in the environment, not `--key` on argv.
+`status`, `stop`, `--help`, `-h`, `--version`, and `-V` do not read stdin. A direct `tfn-link link --key <KEY>` still works as a deprecated fallback and prints a warning. The process you start still takes the key from `TFN_LINK_KEY` or stdin. The detached daemon does not inherit `TFN_LINK_KEY`. The parent writes the key as one stdin line, then closes the pipe. The key is not on the child's argv.
 
 ```bash
 *)

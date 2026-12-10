@@ -125,7 +125,7 @@ tfn-link stop
 
 | Variable | Role |
 | --- | --- |
-| `TFN_LINK_KEY` | Pairing key. Wins over stdin and over deprecated `--key`. |
+| `TFN_LINK_KEY` | Pairing key for the process you start. Wins over stdin and over deprecated `--key`. The detached daemon does not inherit it. The parent writes the key on that child's stdin and closes the pipe. |
 | `TFN_LINK_HOME` | Pid, status, and log directory. Default `~/.tfn-link`. |
 | `TFN_RUNNER_DIR` | Checkout used by `scripts/link.sh` instead of `npx`. |
 | `TFN_NO_BROWSER` | Set to `1` when this linker starts `tfn toc --web`. |

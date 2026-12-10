@@ -6,7 +6,7 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { invocationSkipsKey, normalizeArgv, parseArgs, run } from "./cli.js";
-import { linkChildArgs, linkChildEnv } from "./proc.js";
+import { linkChildArgs, linkChildEnv, spawnBackground } from "./proc.js";
 
 const repoRoot = path.join(path.dirname(fileURLToPath(import.meta.url)), "../..");
 const bin = path.join(repoRoot, "bin/tfn-link.js");
@@ -132,7 +132,7 @@ test("status, stop, help, and version never take the key path", () => {
   assert.equal(invocationSkipsKey(["--key", siteKey36]), false);
 });
 
-test("background spawn keeps the key in TFN_LINK_KEY, not argv", () => {
+test("spawned background env has no TFN_LINK_KEY and the key is one stdin line", async () => {
   const options = {
     key: siteKey36,
     relayUrl: "http://relay.test",
@@ -143,9 +143,46 @@ test("background spawn keeps the key in TFN_LINK_KEY, not argv", () => {
   assert.deepEqual(args, ["--relay-url", "http://relay.test", "--toc-url", "http://toc.test", "--debug"]);
   assert.equal(args.includes("--key"), false);
   assert.equal(args.includes(siteKey36), false);
-  const env = linkChildEnv(options, { PATH: "/usr/bin" }, "/tmp/tfn-link-home");
-  assert.equal(env.TFN_LINK_KEY, siteKey36);
-  assert.equal(env.TFN_LINK_HOME, "/tmp/tfn-link-home");
+
+  const home = mkdtempSync(path.join(tmpdir(), "tfn-link-spawn-"));
+  const parentEnv = { PATH: "/usr/bin", TFN_LINK_KEY: siteKey36, TFN_LINK_HOME: home };
+  const stripped = linkChildEnv(parentEnv, home);
+  assert.equal(Object.hasOwn(stripped, "TFN_LINK_KEY"), false);
+  assert.equal(stripped.TFN_LINK_HOME, home);
+
+  const written = [];
+  let spawned;
+  await assert.rejects(
+    () =>
+      spawnBackground({
+        options,
+        env: parentEnv,
+        waitMs: 200,
+        spawnImpl(exe, argv, opts) {
+          spawned = { exe, argv, env: opts.env, stdio: opts.stdio };
+          return {
+            pid: null,
+            unref() {},
+            stdin: {
+              write(chunk) {
+                written.push(String(chunk));
+              },
+              end() {
+                written.push("END");
+              },
+            },
+          };
+        },
+      }),
+    /exited before it connected/
+  );
+  assert.equal(Object.hasOwn(spawned.env, "TFN_LINK_KEY"), false);
+  assert.equal(spawned.env.PATH, "/usr/bin");
+  assert.equal(spawned.env.TFN_LINK_HOME, home);
+  assert.equal(spawned.stdio[0], "pipe");
+  assert.equal(spawned.argv.includes("--key"), false);
+  assert.equal(spawned.argv.includes(siteKey36), false);
+  assert.deepEqual(written, [`${siteKey36}\n`, "END"]);
 });
 
 test("cli.js does not hard-code a second runner version", () => {

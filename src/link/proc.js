@@ -105,18 +105,29 @@ export function linkChildArgs(options) {
   return args;
 }
 
-/** Child environment. The pairing key is TFN_LINK_KEY, never an argv flag. */
-export function linkChildEnv(options, env = process.env, dir = stateDir(env)) {
+/**
+ * Child environment. The pairing key is not copied. The parent writes it on
+ * the child's stdin instead, so it does not show up in /proc/<pid>/environ.
+ */
+export function linkChildEnv(env = process.env, dir = stateDir(env)) {
   const childEnv = { ...env, TFN_LINK_HOME: dir };
-  if (options && options.key) childEnv.TFN_LINK_KEY = options.key;
+  delete childEnv.TFN_LINK_KEY;
   return childEnv;
+}
+
+/** One stdin line for the detached child, then close the pipe. */
+export function writeChildKey(stdin, key) {
+  if (!stdin || typeof stdin.write !== "function") return;
+  const line = String(key ?? "").replace(/[\r\n]/g, "");
+  stdin.write(`${line}\n`);
+  if (typeof stdin.end === "function") stdin.end();
 }
 
 /**
  * Start the linker in the background and wait until the first heartbeat
  * succeeds or the child reports an error.
  */
-export async function spawnBackground({ options, env = process.env, waitMs = 40_000 } = {}) {
+export async function spawnBackground({ options, env = process.env, waitMs = 40_000, spawnImpl = spawn } = {}) {
   const dir = stateDir(env);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   const existing = readStatus(dir);
@@ -130,11 +141,12 @@ export async function spawnBackground({ options, env = process.env, waitMs = 40_
 
   const logFile = logPath(dir);
   const fd = openSync(logFile, "a", 0o600);
-  const child = spawn(process.execPath, [binPath(), "link", "--foreground", ...linkChildArgs(options)], {
+  const child = spawnImpl(process.execPath, [binPath(), "link", "--foreground", ...linkChildArgs(options)], {
     detached: true,
-    stdio: ["ignore", fd, fd],
-    env: linkChildEnv(options, env, dir),
+    stdio: ["pipe", fd, fd],
+    env: linkChildEnv(env, dir),
   });
+  writeChildKey(child.stdin, options && options.key);
   child.unref();
   closeSync(fd);
 
