@@ -6,18 +6,24 @@ The binary is `tfn-link`. The main `tfn` command stays with [ValoLoco/task-force
 
 ## Connect
 
-Copy the pairing key from Mission Control (Settings, Connect Squad). Paste one command.
+Copy the pairing key from Mission Control (Settings, Connect Squad). Site keys are `tfn_` plus 24 or 36 hex digits. Pass the key in `TFN_LINK_KEY` or on stdin, not on the linker argv.
 
 ### Local squad (Linux or macOS)
 
 ```bash
-npx github:ValoLoco/task-force-null-runner link --key tfn_live_xxxxxxxxxxxxxxxxxxxx
+TFN_LINK_KEY='tfn_<hex>' npx github:ValoLoco/task-force-null-runner link
 ```
 
-Or the site one-liner:
+Or stdin:
 
 ```bash
-curl -fsSL https://task-force-null.buenatura.org/link.sh | bash -s -- --key tfn_live_xxxxxxxxxxxxxxxxxxxx
+printf '%s\n' 'tfn_<hex>' | npx github:ValoLoco/task-force-null-runner link
+```
+
+Or the site one-liner. `link.sh` accepts `--key`, warns, and moves it into `TFN_LINK_KEY`:
+
+```bash
+curl -fsSL https://task-force-null.buenatura.org/link.sh | bash -s -- --key 'tfn_<hex>'
 ```
 
 Nothing is published to npm. `npx` installs from GitHub. The command returns when Mission Control can show Connected. The linker keeps running in the background.
@@ -27,7 +33,7 @@ Nothing is published to npm. `npx` installs from GitHub. The command returns whe
 Same two steps on the headless box (SSH is enough). The linker uses outbound HTTPS only.
 
 ```bash
-npx github:ValoLoco/task-force-null-runner link --key tfn_live_xxxxxxxxxxxxxxxxxxxx
+TFN_LINK_KEY='tfn_<hex>' npx github:ValoLoco/task-force-null-runner link
 ```
 
 Start the local squad first so `http://127.0.0.1:8765/api/chat` answers. On a machine that has the main CLI, the linker runs `tfn toc --web` for you when that port is quiet.
@@ -40,6 +46,8 @@ tfn-link stop
 ```
 
 With the main CLI hook: `tfn link status` and `tfn link stop`.
+
+`tfn-link status` prints `runner_version` (this package's `package.json` version) and `version` (the linked install `VERSION` file, or `null` when that file is missing).
 
 Logs and the pid live in `~/.tfn-link/`. The status file stores the relay URL and the last heartbeat. It does not store the pairing key.
 
@@ -57,24 +65,37 @@ Logs and the pid live in `~/.tfn-link/`. The status file stores the relay URL an
   ;;
 ```
 
-`tfn link --key <KEY>` runs `tfn-link --key <KEY>`. Details and a `link` arm with an install hint: [docs/tfn-hook.md](docs/tfn-hook.md).
+`tfn link` runs `tfn-link link`. `tfn` refuses `--key`. Details: [docs/tfn-hook.md](docs/tfn-hook.md).
 
 These are the same command:
 
 ```bash
-tfn link --key tfn_live_xxx
-tfn-link --key tfn_live_xxx
-tfn-link link --key tfn_live_xxx
-npx github:ValoLoco/task-force-null-runner link --key tfn_live_xxx
+TFN_LINK_KEY='tfn_<hex>' tfn link
+TFN_LINK_KEY='tfn_<hex>' tfn-link link
+printf '%s\n' 'tfn_<hex>' | tfn-link link
 ```
+
+`tfn-link link --key <KEY>` still works as a deprecated direct-invocation fallback and prints a warning.
 
 ## What it does
 
 1. Checks the local squad at `http://127.0.0.1:8765`. Starts `tfn toc --web` only when the main CLI is on `PATH` and nothing is listening.
-2. Pushes a heartbeat immediately, then about every 4 seconds, so the site can show Connected within seconds.
-3. Pulls orders. Sends `?wait=` when the server holds the request. If the server rejects `wait` or answers immediately, it falls back to plain polling.
-4. After an order, polls again quickly (about half a second). While idle, the gap doubles up to 15 seconds.
+2. Pushes a heartbeat immediately, then about every 4 seconds, including when local `/api/state` is down. That `POST /api/v1/cloud/squad/push` with `Authorization: Bearer <key>` is what makes the site update `squad_configs`.
+3. Pulls orders with `orders?wait=15` (the server hold). If the server rejects `wait` or answers immediately, it falls back to plain polling.
+4. After an order, or a poll the server held, the next plain poll waits about half a second. While idle plain polls continue, that gap doubles up to 15 seconds. A successful poll also clears error backoff.
 5. Posts each directive to local `/api/chat`, then reports the result to Mission Control.
+
+Heartbeat body. `version` is the install `VERSION` file, or `null` when it is missing. `state` is left out when the local squad did not answer. `runner_version` is this package's version.
+
+```json
+{
+  "state": {},
+  "timestamp": 0,
+  "version": "v0.3.3",
+  "runner_version": "0.2.0",
+  "heartbeat": true
+}
+```
 
 ```
 squad on this machine  --HTTPS outbound-->  task-force-null.buenatura.org
@@ -93,7 +114,7 @@ squad on this machine  --HTTPS outbound-->  task-force-null.buenatura.org
 ## Commands
 
 ```bash
-tfn-link link --key <key> [--relay-url URL] [--toc-url URL] [--debug] [--foreground]
+tfn-link link [--relay-url URL] [--toc-url URL] [--debug] [--foreground]
 tfn-link status
 tfn-link stop
 ```
@@ -102,6 +123,7 @@ tfn-link stop
 
 | Variable | Role |
 | --- | --- |
+| `TFN_LINK_KEY` | Pairing key. Wins over stdin and over deprecated `--key`. |
 | `TFN_LINK_HOME` | Pid, status, and log directory. Default `~/.tfn-link`. |
 | `TFN_RUNNER_DIR` | Checkout used by `scripts/link.sh` instead of `npx`. |
 | `TFN_NO_BROWSER` | Set to `1` when this linker starts `tfn toc --web`. |

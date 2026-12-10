@@ -6,7 +6,16 @@ When `tfn-link` is on `PATH`, `tfn link` should hand off to it. When the main CL
 
 ## What the hook does
 
-In `scripts/tfn`, replace the unknown-command branch with a git-style dispatch. `tfn link --key <KEY>` executes `tfn-link --key <KEY>`. The word `link` is the command name. The linker also accepts `tfn-link link --key <KEY>`, which is what `npx github:ValoLoco/task-force-null-runner` passes through.
+In `scripts/tfn`, `link` hands off to this binary. The pairing key is `TFN_LINK_KEY` or one stdin line. `tfn` refuses `--key`, `-k`, and the `=` / attached forms (exit 2) so the key never reaches argv.
+
+What `tfn` executes:
+
+- `tfn link` and `tfn link [flags...]` run `tfn-link link [flags...]`
+- `tfn link status` runs `tfn-link status`
+- `tfn link stop` runs `tfn-link stop`
+- `tfn link --help`, `-h`, `--version`, and `-V` are forwarded as-is (`tfn-link --help`, and the same for the other three)
+
+`status`, `stop`, `--help`, `-h`, `--version`, and `-V` do not read stdin. A direct `tfn-link link --key <KEY>` still works as a deprecated fallback and prints a warning. The background daemon is spawned with `TFN_LINK_KEY` in the environment, not `--key` on argv.
 
 ```bash
 *)
@@ -18,20 +27,20 @@ In `scripts/tfn`, replace the unknown-command branch with a git-style dispatch. 
   ;;
 ```
 
-A `link` arm with a clearer install hint:
+The `link` arm exports the key as `TFN_LINK_KEY` (from the environment, or from one stdin line) and refuses `--key` before exec:
 
 ```bash
 link)
-  if command -v tfn-link >/dev/null 2>&1; then
-    exec tfn-link "$@"
-  fi
-  err "tfn-link is not on PATH."
-  printf 'Run: npx github:ValoLoco/task-force-null-runner link --key <KEY>\n' >&2
-  exit 127
+  # Refuse --key / -k (exit 2). Read stdin only when TFN_LINK_KEY is empty
+  # and the subcommand is not status, stop, help, or version.
+  case "${1:-}" in
+    status|stop|link|--help|-h|--version|-V)
+      exec tfn-link "$@"
+      ;;
+  esac
+  exec tfn-link link "$@"
   ;;
 ```
-
-`tfn link status` and `tfn link stop` become `tfn-link status` and `tfn-link stop`.
 
 ## Squad startup
 

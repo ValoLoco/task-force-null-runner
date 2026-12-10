@@ -1,22 +1,38 @@
 import { Command } from "commander";
 import { PairingDaemon } from "./daemon.js";
+import { resolvePairingKey } from "./key.js";
 import { formatStatus, isPidAlive, readStatus, spawnBackground, stateDir, stopDaemon } from "./proc.js";
+import { findMainCli } from "./toc.js";
+import { RUNNER_VERSION, readInstallVersion, tfnRootFromCli } from "./version.js";
 
-export const VERSION = "0.2.0";
+export { RUNNER_VERSION };
 
 const COMMANDS = new Set(["link", "status", "stop"]);
+const NO_KEY_FLAGS = new Set(["--help", "-h", "--version", "-V"]);
 
 /**
- * The main `tfn` CLI hook runs `tfn-link` with the arguments that followed `link`.
- * `tfn link --key ...` arrives as `--key ...`. `npx` arrives as `link --key ...`.
- * Both shapes run the link command. `status` and `stop` stay themselves.
+ * The main `tfn` CLI runs `tfn-link link [flags...]`.
+ * `tfn link status` and `tfn link stop` arrive as `status` and `stop`.
+ * `--help`, `-h`, `--version`, and `-V` are forwarded as-is.
+ * A direct `tfn-link --key ...` still selects link. That flag is deprecated.
  */
 export function normalizeArgv(argv) {
   if (!argv.length) return argv;
   const head = argv[0];
   if (COMMANDS.has(head)) return argv;
-  if (head === "--help" || head === "-h" || head === "--version" || head === "-V") return argv;
+  if (NO_KEY_FLAGS.has(head)) return argv;
   return ["link", ...argv];
+}
+
+/**
+ * status, stop, help, and version never read stdin. link --help does not either.
+ */
+export function invocationSkipsKey(argv) {
+  const args = normalizeArgv(argv);
+  if (!args.length) return true;
+  if (NO_KEY_FLAGS.has(args[0]) || args[0] === "status" || args[0] === "stop") return true;
+  if (args[0] === "link" && args.some((arg) => arg === "--help" || arg === "-h")) return true;
+  return false;
 }
 
 export function buildProgram(handlers = {}, { overrideExit = false } = {}) {
@@ -28,12 +44,15 @@ export function buildProgram(handlers = {}, { overrideExit = false } = {}) {
   program
     .name("tfn-link")
     .description("Link a local or Grok Bot squad to Task Force Null Mission Control")
-    .version(VERSION);
+    .version(RUNNER_VERSION);
 
   program
     .command("link")
-    .description("Pair this machine with Mission Control and run the linker")
-    .requiredOption("-k, --key <key>", "Pairing key from Mission Control (tfn_live_...)")
+    .description("Pair this machine with Mission Control. The key comes from TFN_LINK_KEY or stdin.")
+    .option(
+      "-k, --key <key>",
+      "Deprecated. Pairing key on the command line. Prefer TFN_LINK_KEY or stdin. Site keys are tfn_ plus 24 or 36 hex digits."
+    )
     .option("-u, --relay-url <url>", "Mission Control URL", "https://task-force-null.buenatura.org")
     .option("-t, --toc-url <url>", "Local squad URL", "http://127.0.0.1:8765")
     .option("-d, --debug", "Print heartbeat and order logs")
@@ -43,7 +62,7 @@ export function buildProgram(handlers = {}, { overrideExit = false } = {}) {
         await handlers.onLink(options);
         return;
       }
-      await runLink(options);
+      await startLink(await withResolvedKey(options));
     });
 
   program
@@ -94,7 +113,18 @@ export function parseArgs(argv) {
   return result;
 }
 
-async function runLink(options) {
+async function withResolvedKey(options, deps = {}) {
+  const resolved = await resolvePairingKey({
+    optionKey: options.key,
+    env: deps.env ?? process.env,
+    stdin: deps.stdin ?? process.stdin,
+    readStdin: deps.readStdin,
+    warn: deps.warn,
+  });
+  return { ...options, key: resolved.key, keySource: resolved.source };
+}
+
+async function startLink(options) {
   if (options.foreground || process.env.TFN_LINK_FOREGROUND === "1") {
     const daemon = new PairingDaemon({
       pairingKey: options.key,
@@ -129,7 +159,19 @@ function runStatus() {
   const dir = stateDir();
   const status = readStatus(dir);
   const alive = Boolean(status && isPidAlive(status.pid) && status.phase !== "stopped");
-  console.log(formatStatus(status, alive));
+  let lookedUp = null;
+  try {
+    lookedUp = readInstallVersion(tfnRootFromCli(findMainCli()));
+  } catch {
+    lookedUp = null;
+  }
+  const installVersion = lookedUp != null ? lookedUp : (status?.version ?? null);
+  console.log(
+    formatStatus(status, alive, {
+      runnerVersion: RUNNER_VERSION,
+      installVersion,
+    })
+  );
   if (!alive && status?.phase === "error") process.exitCode = 1;
 }
 
@@ -142,8 +184,25 @@ function runStop() {
   console.log(`tfn-link: stopped (pid ${result.status.pid})`);
 }
 
-export async function run(argv) {
-  const program = buildProgram();
+export async function run(argv, deps = {}) {
+  const program = buildProgram({
+    async onLink(options) {
+      const linked = await withResolvedKey(options, deps);
+      if (deps.onLink) {
+        await deps.onLink(linked);
+        return;
+      }
+      await startLink(linked);
+    },
+    onStatus() {
+      if (deps.onStatus) return deps.onStatus();
+      return runStatus();
+    },
+    onStop() {
+      if (deps.onStop) return deps.onStop();
+      return runStop();
+    },
+  });
   const normalized = normalizeArgv(argv);
   if (normalized.length === 0) {
     program.outputHelp();

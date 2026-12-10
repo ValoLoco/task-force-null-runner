@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { normalizeArgv, parseArgs } from "./cli.js";
+import { invocationSkipsKey, normalizeArgv, parseArgs, run } from "./cli.js";
+import { linkChildArgs, linkChildEnv } from "./proc.js";
 
 const repoRoot = path.join(path.dirname(fileURLToPath(import.meta.url)), "../..");
 const bin = path.join(repoRoot, "bin/tfn-link.js");
@@ -48,9 +49,14 @@ test("normalizeArgv keeps status and stop, and prepends link for flags", () => {
   assert.equal(parseArgs(["stop"]).command, "stop");
 });
 
-test("link requires a pairing key", () => {
-  assert.throws(() => parseArgs(["link"]), /key/i);
-  assert.throws(() => parseArgs(["--relay-url", "http://relay.test"]), /key/i);
+test("link does not require --key", () => {
+  const parsed = parseArgs(["link", "--relay-url", "http://relay.test"]);
+  assert.equal(parsed.command, "link");
+  assert.equal(parsed.options.key, undefined);
+  assert.equal(parsed.options.relayUrl, "http://relay.test");
+  const bare = parseArgs(["--relay-url", "http://relay.test"]);
+  assert.equal(bare.command, "link");
+  assert.equal(bare.options.key, undefined);
 });
 
 test("the bin help names tfn-link, status, and stop", () => {
@@ -96,4 +102,338 @@ test("stop signals the recorded pid", () => {
   assert.equal(result.status, 0, result.stderr);
   assert.match(result.stdout, new RegExp(`stopped \\(pid ${pid}\\)`));
   assert.throws(() => process.kill(pid, 0));
+});
+
+const siteKey24 = `tfn_${"b".repeat(24)}`;
+const siteKey36 = `tfn_${"a".repeat(36)}`;
+
+function writeExe(dir, name, body) {
+  const file = path.join(dir, name);
+  writeFileSync(file, body, { mode: 0o755 });
+  chmodSync(file, 0o755);
+  return file;
+}
+
+test("status, stop, help, and version never take the key path", () => {
+  for (const argv of [
+    ["status"],
+    ["stop"],
+    ["--help"],
+    ["-h"],
+    ["--version"],
+    ["-V"],
+    ["link", "--help"],
+    ["link", "-h"],
+  ]) {
+    assert.equal(invocationSkipsKey(argv), true, argv.join(" "));
+  }
+  assert.equal(invocationSkipsKey(["link"]), false);
+  assert.equal(invocationSkipsKey(["link", "--foreground"]), false);
+  assert.equal(invocationSkipsKey(["--key", siteKey36]), false);
+});
+
+test("background spawn keeps the key in TFN_LINK_KEY, not argv", () => {
+  const options = {
+    key: siteKey36,
+    relayUrl: "http://relay.test",
+    tocUrl: "http://toc.test",
+    debug: true,
+  };
+  const args = linkChildArgs(options);
+  assert.deepEqual(args, ["--relay-url", "http://relay.test", "--toc-url", "http://toc.test", "--debug"]);
+  assert.equal(args.includes("--key"), false);
+  assert.equal(args.includes(siteKey36), false);
+  const env = linkChildEnv(options, { PATH: "/usr/bin" }, "/tmp/tfn-link-home");
+  assert.equal(env.TFN_LINK_KEY, siteKey36);
+  assert.equal(env.TFN_LINK_HOME, "/tmp/tfn-link-home");
+});
+
+test("cli.js does not hard-code a second runner version", () => {
+  const src = readFileSync(path.join(repoRoot, "src/link/cli.js"), "utf8");
+  assert.equal(src.includes('VERSION = "'), false);
+  assert.match(src, /RUNNER_VERSION/);
+});
+
+test("--version and -V print the package.json version and do not read stdin", () => {
+  const pkg = JSON.parse(readFileSync(path.join(repoRoot, "package.json"), "utf8"));
+  for (const flag of ["--version", "-V"]) {
+    const result = spawnSync(process.execPath, [bin, flag], {
+      encoding: "utf8",
+      input: "tfn_should_not_be_read\n",
+      env: { ...process.env, TFN_LINK_KEY: "" },
+    });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stdout.trim(), pkg.version);
+    assert.doesNotMatch(result.stderr, /tfn_should_not_be_read/);
+    assert.doesNotMatch(`${result.stdout}\n${result.stderr}`, /No pairing key/);
+  }
+});
+
+test("help does not read stdin or require a key", () => {
+  for (const args of [["--help"], ["-h"], ["link", "--help"]]) {
+    const result = spawnSync(process.execPath, [bin, ...args], {
+      encoding: "utf8",
+      input: "tfn_should_not_be_read\n",
+      env: { ...process.env, TFN_LINK_KEY: "" },
+    });
+    assert.equal(result.status, 0, `${args.join(" ")}\n${result.stderr}`);
+    assert.match(result.stdout, /tfn-link/);
+    assert.doesNotMatch(`${result.stdout}\n${result.stderr}`, /No pairing key/);
+    assert.equal(result.stdout.includes("\u2014"), false);
+  }
+  const linkHelp = spawnSync(process.execPath, [bin, "link", "--help"], { encoding: "utf8" });
+  assert.match(linkHelp.stdout, /TFN_LINK_KEY/);
+  assert.match(linkHelp.stdout, /stdin/);
+  assert.equal(linkHelp.stdout.includes("tfn_live_"), false);
+});
+
+test("status and stop never read stdin", async () => {
+  let reads = 0;
+  const readStdin = async () => {
+    reads += 1;
+    return "tfn_secret";
+  };
+  await run(["status"], { readStdin, onStatus() {} });
+  await run(["stop"], { readStdin, onStop() {} });
+  assert.equal(reads, 0);
+});
+
+test("stop does not require a key when stdin has a line", () => {
+  const home = mkdtempSync(path.join(tmpdir(), "tfn-link-stop-stdin-"));
+  const result = spawnSync(process.execPath, [bin, "stop"], {
+    encoding: "utf8",
+    input: "tfn_should_not_be_read\n",
+    env: { ...process.env, TFN_LINK_HOME: home, TFN_LINK_KEY: "" },
+  });
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /stopped/);
+  assert.doesNotMatch(`${result.stdout}\n${result.stderr}`, /tfn_should_not_be_read/);
+});
+
+test("link without a key exits non-zero and names TFN_LINK_KEY and stdin", () => {
+  for (const input of ["\n", "   \n", ""]) {
+    const result = spawnSync(process.execPath, [bin, "link"], {
+      encoding: "utf8",
+      input,
+      env: { ...process.env, TFN_LINK_KEY: "" },
+      timeout: 10000,
+    });
+    assert.notEqual(result.status, 0, input);
+    const text = `${result.stdout}\n${result.stderr}`;
+    assert.match(text, /TFN_LINK_KEY/);
+    assert.match(text, /stdin/);
+  }
+});
+
+test("TFN_LINK_KEY wins and stdin is not read", async () => {
+  let reads = 0;
+  let seen;
+  await run(["link", "--foreground"], {
+    env: { TFN_LINK_KEY: siteKey36 },
+    stdin: { isTTY: false },
+    readStdin: async () => {
+      reads += 1;
+      return "tfn_fromstdin";
+    },
+    onLink(options) {
+      seen = options;
+    },
+  });
+  assert.equal(reads, 0);
+  assert.equal(seen.key, siteKey36);
+  assert.equal(seen.keySource, "env");
+});
+
+test("an empty TFN_LINK_KEY reads one trimmed stdin line", async () => {
+  let seen;
+  await run(["link"], {
+    env: { TFN_LINK_KEY: "" },
+    stdin: { isTTY: false },
+    readStdin: async () => `  ${siteKey24}\r`,
+    onLink(options) {
+      seen = options;
+    },
+  });
+  assert.equal(seen.key, siteKey24);
+  assert.equal(seen.keySource, "stdin");
+});
+
+test("a TTY without TFN_LINK_KEY does not read stdin", async () => {
+  let reads = 0;
+  await assert.rejects(
+    () =>
+      run(["link"], {
+        env: {},
+        stdin: { isTTY: true },
+        readStdin: async () => {
+          reads += 1;
+          return siteKey36;
+        },
+        onLink() {
+          throw new Error("linked");
+        },
+      }),
+    (error) => {
+      assert.match(error.message, /TFN_LINK_KEY/);
+      assert.match(error.message, /stdin/);
+      assert.equal(error.exitCode, 1);
+      return true;
+    }
+  );
+  assert.equal(reads, 0);
+});
+
+test("a blank stdin line is not a key", async () => {
+  await assert.rejects(
+    () =>
+      run(["link"], {
+        env: { TFN_LINK_KEY: "" },
+        stdin: { isTTY: false },
+        readStdin: async () => "   \r",
+        onLink() {
+          throw new Error("linked");
+        },
+      }),
+    (error) => {
+      assert.match(error.message, /TFN_LINK_KEY/);
+      assert.match(error.message, /stdin/);
+      assert.equal(error.exitCode, 1);
+      return true;
+    }
+  );
+});
+
+test("--key is a deprecated fallback and warns", async () => {
+  const warnings = [];
+  let seen;
+  await run(["--key", siteKey36], {
+    env: {},
+    stdin: { isTTY: true },
+    warn: (message) => warnings.push(message),
+    onLink(options) {
+      seen = options;
+    },
+  });
+  assert.equal(seen.key, siteKey36);
+  assert.equal(seen.keySource, "argv");
+  assert.match(warnings.join("\n"), /deprecated/);
+  assert.match(warnings.join("\n"), /TFN_LINK_KEY/);
+  assert.match(warnings.join("\n"), /stdin/);
+  assert.equal(warnings.join("\n").includes(siteKey36), false);
+});
+
+test("TFN_LINK_KEY wins over --key and stdin", async () => {
+  const warnings = [];
+  let seen;
+  await run(["link", "--key", siteKey24], {
+    env: { TFN_LINK_KEY: siteKey36 },
+    stdin: { isTTY: false },
+    readStdin: async () => {
+      throw new Error("stdin was read");
+    },
+    warn: (message) => warnings.push(message),
+    onLink(options) {
+      seen = options;
+    },
+  });
+  assert.equal(seen.key, siteKey36);
+  assert.equal(seen.keySource, "env");
+  assert.match(warnings.join("\n"), /deprecated/);
+});
+
+test("a non-site key warns and is still accepted", async () => {
+  const warnings = [];
+  let seen;
+  await run(["link", "--key", "tfn_live_abc"], {
+    env: {},
+    stdin: { isTTY: true },
+    warn: (message) => warnings.push(message),
+    onLink(options) {
+      seen = options;
+    },
+  });
+  assert.equal(seen.key, "tfn_live_abc");
+  assert.equal(seen.keySource, "argv");
+  assert.match(warnings.join("\n"), /24 or 36 hex/);
+  assert.equal(warnings.join("\n").includes("tfn_live_abc"), false);
+});
+
+test("status prints the runner version and the install VERSION", () => {
+  const home = mkdtempSync(path.join(tmpdir(), "tfn-link-st-"));
+  const root = mkdtempSync(path.join(tmpdir(), "tfn-root-"));
+  writeFileSync(path.join(root, "VERSION"), "v0.3.3\n");
+  const scripts = path.join(root, "scripts");
+  mkdirSync(scripts);
+  writeExe(scripts, "tfn", "#!/bin/sh\n# Task Force Null unified CLI\n# toc --web\n");
+  const pkg = JSON.parse(readFileSync(path.join(repoRoot, "package.json"), "utf8"));
+  const result = spawnSync(process.execPath, [bin, "status"], {
+    encoding: "utf8",
+    input: "tfn_should_not_be_read\n",
+    env: { ...process.env, TFN_LINK_HOME: home, PATH: scripts, TFN_LINK_KEY: "" },
+  });
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /tfn-link: stopped/);
+  assert.match(result.stdout, new RegExp(`runner_version: ${pkg.version}`));
+  assert.match(result.stdout, /version: v0\.3\.3/);
+  assert.doesNotMatch(`${result.stdout}\n${result.stderr}`, /tfn_should_not_be_read/);
+});
+
+test("status prints version null when the install VERSION file is missing", () => {
+  const home = mkdtempSync(path.join(tmpdir(), "tfn-link-st-none-"));
+  const empty = mkdtempSync(path.join(tmpdir(), "tfn-link-path-"));
+  const pkg = JSON.parse(readFileSync(path.join(repoRoot, "package.json"), "utf8"));
+  const result = spawnSync(process.execPath, [bin, "status"], {
+    encoding: "utf8",
+    input: "",
+    env: { ...process.env, TFN_LINK_HOME: home, PATH: empty, TFN_LINK_KEY: "" },
+  });
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, new RegExp(`runner_version: ${pkg.version}`));
+  assert.match(result.stdout, /version: null/);
+});
+
+test("link.sh moves --key into TFN_LINK_KEY and does not pass it on argv", () => {
+  const binDir = mkdtempSync(path.join(tmpdir(), "tfn-link-sh-"));
+  const record = path.join(binDir, "record");
+  writeExe(
+    binDir,
+    "node",
+    `#!/bin/sh
+if [ "$1" = "-p" ]; then
+  echo 22
+  exit 0
+fi
+printf '%s\\n' "$@" > '${record}.argv'
+if [ -n "\${TFN_LINK_KEY+x}" ]; then
+  printf '%s' "$TFN_LINK_KEY" > '${record}.key'
+else
+  printf '%s' unset > '${record}.key'
+fi
+exit 0
+`
+  );
+  const script = path.join(repoRoot, "scripts/link.sh");
+  const env = { ...process.env, PATH: `${binDir}:${process.env.PATH}` };
+  delete env.TFN_LINK_KEY;
+  const deprecated = spawnSync("bash", [script, "--key", "tfn_fromflag", "--debug"], {
+    encoding: "utf8",
+    env,
+  });
+  assert.equal(deprecated.status, 0, deprecated.stderr);
+  assert.match(deprecated.stderr, /deprecated/);
+  assert.match(deprecated.stderr, /TFN_LINK_KEY/);
+  const argv = readFileSync(`${record}.argv`, "utf8");
+  assert.match(argv, /(?:^|\n)link\n/);
+  assert.match(argv, /--debug/);
+  assert.equal(argv.includes("--key"), false);
+  assert.equal(argv.includes("tfn_fromflag"), false);
+  assert.equal(readFileSync(`${record}.key`, "utf8"), "tfn_fromflag");
+
+  const winner = spawnSync("bash", [script, "--key", "tfn_fromflag"], {
+    encoding: "utf8",
+    env: { ...env, TFN_LINK_KEY: "tfn_fromenv" },
+  });
+  assert.equal(winner.status, 0, winner.stderr);
+  assert.equal(readFileSync(`${record}.key`, "utf8"), "tfn_fromenv");
+  assert.equal(readFileSync(`${record}.argv`, "utf8").includes("--key"), false);
 });

@@ -2,7 +2,8 @@
 # Site one-liner for Task Force Null linker.
 # Host this file at https://task-force-null.buenatura.org/link.sh
 #
-#   curl -fsSL https://task-force-null.buenatura.org/link.sh | bash -s -- --key tfn_live_xxx
+#   curl -fsSL https://task-force-null.buenatura.org/link.sh | bash -s -- --key tfn_<hex>
+#   TFN_LINK_KEY=tfn_<hex> ./scripts/link.sh
 #
 # Linux, macOS, and a headless Grok Bot box. Outbound HTTPS only.
 # No npm publish. Uses npx github:ValoLoco/task-force-null-runner when this
@@ -17,12 +18,16 @@ usage() {
   cat <<EOF
 tfn-link: connect a squad to Mission Control
 
-Usage: link.sh --key <pairing-key> [options]
+Usage: TFN_LINK_KEY=<key> link.sh [options]
+       printf '%s\n' <key> | link.sh [options]
+       link.sh --key <key> [options]
 
-Required:
-  -k, --key <key>        Pairing key from Mission Control
+The pairing key is TFN_LINK_KEY, or one stdin line when that variable is
+empty and stdin is not a terminal. Site keys are tfn_ plus 24 or 36 hex
+digits. --key is a deprecated fallback and is not forwarded on argv.
 
 Options:
+  -k, --key <key>        Deprecated. Prefer TFN_LINK_KEY or stdin.
   -u, --relay-url <url>  Mission Control URL (default: ${DEFAULT_RELAY})
   -t, --toc-url <url>    Local squad URL (default: ${DEFAULT_TOC})
   -d, --debug            Print heartbeat and order logs
@@ -30,8 +35,8 @@ Options:
   -h, --help             Show this help
 
 Examples:
-  curl -fsSL https://task-force-null.buenatura.org/link.sh | bash -s -- --key tfn_live_xxx
-  npx github:ValoLoco/task-force-null-runner link --key tfn_live_xxx
+  TFN_LINK_KEY='tfn_<hex>' npx github:ValoLoco/task-force-null-runner link
+  curl -fsSL https://task-force-null.buenatura.org/link.sh | bash -s -- --key 'tfn_<hex>'
 EOF
 }
 
@@ -87,10 +92,12 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-if [[ -z "$KEY" ]]; then
-  echo "Error: --key is required. Copy it from Mission Control, then paste this command again." >&2
-  usage >&2
-  exit 1
+# --key stays out of the node argv. TFN_LINK_KEY wins when it is already set.
+if [[ -n "$KEY" ]]; then
+  echo "warning: --key is deprecated. Set TFN_LINK_KEY or pipe the key on stdin." >&2
+  if [[ -z "${TFN_LINK_KEY:-}" ]]; then
+    export TFN_LINK_KEY="$KEY"
+  fi
 fi
 
 if ! command -v node >/dev/null 2>&1; then
@@ -104,7 +111,7 @@ if [[ "$NODE_MAJOR" -lt 18 ]]; then
   exit 1
 fi
 
-ARGS=(link --key "$KEY" --relay-url "$RELAY_URL" --toc-url "$TOC_URL")
+ARGS=(link --relay-url "$RELAY_URL" --toc-url "$TOC_URL")
 if [[ "$DEBUG" == true ]]; then
   ARGS+=(--debug)
 fi

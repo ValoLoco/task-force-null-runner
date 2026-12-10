@@ -1,7 +1,12 @@
 import assert from "node:assert/strict";
 import http from "node:http";
 import test from "node:test";
+import { mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { HEARTBEAT_MS } from "./backoff.js";
 import { PairingDaemon } from "./daemon.js";
+import { RUNNER_VERSION } from "./version.js";
 
 function json(res, status, body) {
   const payload = JSON.stringify(body);
@@ -40,8 +45,14 @@ function daemonFor(url, extra = {}) {
     relayUrl: url,
     tocUrl: url,
     longPoll: false,
+    installVersion: null,
+    findCli: () => null,
     ...extra,
   });
+}
+
+function waitParam(url) {
+  return new URL(url, "http://relay.test").searchParams.get("wait");
 }
 
 test("order round-trip pushes a heartbeat, runs chat, and reports the result", async () => {
@@ -64,6 +75,9 @@ test("order round-trip pushes a heartbeat, runs chat, and reports the result", a
       const posted = JSON.parse(body);
       assert.equal(posted.heartbeat, true);
       assert.equal(posted.state.mission, "alpha");
+      assert.equal(posted.version, null);
+      assert.equal(posted.runner_version, RUNNER_VERSION);
+      assert.equal(typeof posted.timestamp, "number");
       json(res, 200, { ok: true, pending_orders_count: 1 });
       return;
     }
@@ -141,6 +155,8 @@ test("an unreachable relay fails before orders are pulled", async () => {
       relayUrl: "http://127.0.0.1:9",
       tocUrl: toc.url,
       longPoll: false,
+      installVersion: null,
+      findCli: () => null,
     });
     await assert.rejects(() => daemon.tick(), (error) => {
       assert.equal(error.code, "unreachable");
@@ -230,7 +246,8 @@ test("long-poll ?wait= delivers an order that arrives while the request is held"
     assert.equal(cycle.held, true);
     assert.equal(cycle.sleepMs, 0);
     assert.equal(cycle.results[0].reply, "held-pong");
-    assert.ok(server.hits.some((hit) => hit.url.includes("wait=1")));
+    const waited = server.hits.find((hit) => hit.method === "GET" && hit.url.includes("wait="));
+    assert.equal(waitParam(waited.url), "15");
   } finally {
     await server.close();
   }
@@ -272,7 +289,7 @@ test("a server that rejects ?wait= falls back to plain polling", async () => {
     assert.equal(cycle.results[0].reply, "plain");
     const orderGets = server.hits.filter((hit) => hit.method === "GET" && hit.url.includes("/squad/orders"));
     assert.equal(orderGets.length, 2);
-    assert.match(orderGets[0].url, /wait=/);
+    assert.equal(waitParam(orderGets[0].url), "15");
     assert.equal(orderGets[1].url.includes("wait="), false);
   } finally {
     await server.close();
@@ -305,5 +322,126 @@ test("an immediate empty wait response disables long-poll and idles with backoff
     assert.equal(cycle.orderDelay, 1000);
   } finally {
     await server.close();
+  }
+});
+
+function mockJson(status, body) {
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    json: async () => body,
+    text: async () => JSON.stringify(body ?? {}),
+  };
+}
+
+test("orders long-poll asks for a 15s hold even when backoff is larger", async () => {
+  const urls = [];
+  const daemon = new PairingDaemon({
+    pairingKey: "k",
+    relayUrl: "http://relay.test",
+    tocUrl: "http://toc.test",
+    longPoll: true,
+    installVersion: null,
+    fetchImpl: async (url) => {
+      urls.push(String(url));
+      return mockJson(200, { orders: [], long_poll: true });
+    },
+  });
+  daemon.orderDelay = 500;
+  await daemon.requestOrders({ wait: true });
+  daemon.orderDelay = 60_000;
+  await daemon.requestOrders({ wait: true });
+  assert.deepEqual(urls.map((url) => waitParam(url)), ["15", "15"]);
+});
+
+test("heartbeat version is the linked install VERSION file", async () => {
+  const root = mkdtempSync(path.join(tmpdir(), "tfn-root-"));
+  writeFileSync(path.join(root, "VERSION"), "v0.3.3\n");
+  let body;
+  const daemon = new PairingDaemon({
+    pairingKey: "k",
+    relayUrl: "http://relay.test",
+    tocUrl: "http://toc.test",
+    tfnRoot: root,
+    fetchImpl: async (url, opts = {}) => {
+      const target = String(url);
+      if (target.endsWith("/api/state")) return mockJson(200, { mission: "alpha" });
+      body = JSON.parse(opts.body);
+      return mockJson(200, { ok: true });
+    },
+  });
+  await daemon.heartbeat();
+  assert.deepEqual(body, {
+    state: { mission: "alpha" },
+    timestamp: body.timestamp,
+    version: "v0.3.3",
+    runner_version: RUNNER_VERSION,
+    heartbeat: true,
+  });
+});
+
+test("heartbeat runs every 4s and still pushes when local state is down", async () => {
+  const pushes = [];
+  const pairingKey = `tfn_${"a".repeat(36)}`;
+  const daemon = new PairingDaemon({
+    pairingKey,
+    relayUrl: "http://relay.test",
+    tocUrl: "http://toc.test",
+    installVersion: null,
+    findCli: () => null,
+    homeDir: mkdtempSync(path.join(tmpdir(), "tfn-link-hb-")),
+    fetchImpl: async (url, opts = {}) => {
+      const target = String(url);
+      if (target.includes("/api/state")) {
+        const error = new Error("connect ECONNREFUSED");
+        error.code = "ECONNREFUSED";
+        throw error;
+      }
+      if (target.includes("/squad/push")) {
+        pushes.push({
+          body: JSON.parse(opts.body),
+          authorization: opts.headers.Authorization,
+        });
+        return mockJson(200, { ok: true, pending_orders_count: 0 });
+      }
+      throw new Error(`unexpected ${target}`);
+    },
+  });
+  daemon.ensureLocal = async () => ({ spawned: false, child: null });
+  daemon.installSignals = () => {};
+  daemon.pullAndExecute = async () => {
+    daemon.running = false;
+    return { held: true, activity: false };
+  };
+
+  const timers = [];
+  const originalSet = globalThis.setInterval;
+  const originalClear = globalThis.clearInterval;
+  globalThis.setInterval = (fn, ms) => {
+    const id = { fn, ms, unref() {} };
+    timers.push(id);
+    return id;
+  };
+  globalThis.clearInterval = () => {};
+  try {
+    await daemon.startForeground();
+    assert.equal(timers.length, 1);
+    assert.equal(timers[0].ms, 4000);
+    assert.equal(HEARTBEAT_MS, 4000);
+    assert.equal(pushes.length, 1);
+    await timers[0].fn();
+    assert.equal(pushes.length, 2);
+    for (const push of pushes) {
+      assert.equal(push.authorization, `Bearer ${pairingKey}`);
+      assert.equal(push.body.heartbeat, true);
+      assert.equal(Object.hasOwn(push.body, "state"), false);
+      assert.equal(push.body.version, null);
+      assert.equal(push.body.runner_version, RUNNER_VERSION);
+      assert.equal(typeof push.body.timestamp, "number");
+    }
+  } finally {
+    globalThis.setInterval = originalSet;
+    globalThis.clearInterval = originalClear;
+    daemon.running = false;
   }
 });

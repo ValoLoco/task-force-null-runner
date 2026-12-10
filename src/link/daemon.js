@@ -7,8 +7,9 @@ import {
   isNetworkError,
   isTimeoutError,
 } from "./errors.js";
-import { ensureLocalSquad } from "./toc.js";
+import { ensureLocalSquad, findMainCli } from "./toc.js";
 import { writeStatus, logPath } from "./proc.js";
+import { RUNNER_VERSION, readInstallVersion, tfnRootFromCli } from "./version.js";
 
 function stripSlash(url) {
   return String(url || "").replace(/\/$/, "");
@@ -46,6 +47,8 @@ export class PairingDaemon {
     sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
     tocAttempts,
     probeMs = 400,
+    installVersion,
+    tfnRoot = null,
   } = {}) {
     this.pairingKey = pairingKey;
     this.relayUrl = stripSlash(relayUrl);
@@ -60,6 +63,10 @@ export class PairingDaemon {
     this.sleep = sleep;
     this.tocAttempts = tocAttempts;
     this.probeMs = probeMs;
+    this.installVersion = installVersion;
+    this.tfnRoot = tfnRoot;
+    this._tfnRootResolved = false;
+    this._resolvedTfnRoot = null;
     this.running = false;
     this.fatal = false;
     this.orderDelay = FAST_MS;
@@ -89,8 +96,49 @@ export class PairingDaemon {
       log: logPath(dir),
       spawnedToc: this.spawnedToc,
       tocPid: this.tocChild?.pid || null,
+      version: this.resolveInstallVersion(),
+      runnerVersion: RUNNER_VERSION,
       ...patch,
     });
+  }
+
+  resolveTfnRoot() {
+    if (this._tfnRootResolved) return this._resolvedTfnRoot;
+    this._tfnRootResolved = true;
+    if (this.tfnRoot) {
+      this._resolvedTfnRoot = this.tfnRoot;
+      return this._resolvedTfnRoot;
+    }
+    try {
+      const find = this.findCli || findMainCli;
+      this._resolvedTfnRoot = tfnRootFromCli(find());
+    } catch {
+      this._resolvedTfnRoot = null;
+    }
+    return this._resolvedTfnRoot;
+  }
+
+  resolveInstallVersion() {
+    if (this.installVersion !== undefined) return this.installVersion;
+    return readInstallVersion(this.resolveTfnRoot());
+  }
+
+  /**
+   * Body for POST /api/v1/cloud/squad/push.
+   * The bearer token on that call is what makes the site update squad_configs.
+   * `version` is the linked install VERSION file, or null when it is missing.
+   * `state` is omitted when the local squad did not answer, so a dead TOC
+   * still refreshes last_heartbeat and does not wipe last_state.
+   */
+  buildHeartbeat(state) {
+    const payload = {
+      timestamp: Date.now(),
+      version: this.resolveInstallVersion(),
+      runner_version: RUNNER_VERSION,
+      heartbeat: true,
+    };
+    if (state && typeof state === "object") payload.state = state;
+    return payload;
   }
 
   async readState() {
@@ -128,12 +176,7 @@ export class PairingDaemon {
           "Content-Type": "application/json",
           Authorization: `Bearer ${this.pairingKey}`,
         },
-        body: JSON.stringify({
-          state,
-          timestamp: Date.now(),
-          version: "1.0",
-          heartbeat: true,
-        }),
+        body: JSON.stringify(this.buildHeartbeat(state)),
         signal: AbortSignal.timeout(10_000),
       });
     } catch (error) {
@@ -331,7 +374,7 @@ export class PairingDaemon {
    * Used by the run loop and by tests with a mocked server.
    */
   async tick() {
-    const state = await this.readState();
+    const state = await this.readStateForHeartbeat();
     await this.pushState(state);
     const pulled = await this.pullOrders();
     const results = [];
@@ -345,12 +388,14 @@ export class PairingDaemon {
       results.push(result);
       activity = true;
     }
+    const held = Boolean(pulled.held) && this.longPollSupported === true;
     this.orderDelay = nextDelay({
       previous: this.orderDelay,
       hadActivity: activity,
       errored: false,
+      succeeded: true,
+      held,
     });
-    const held = Boolean(pulled.held) && this.longPollSupported === true;
     return {
       results,
       activity,
@@ -428,7 +473,7 @@ export class PairingDaemon {
     this.info(`Connected. Heartbeat every ${HEARTBEAT_MS / 1000}s. Orders use ${this.longPoll === false ? "plain polling" : "long-poll when the server supports ?wait="}.`);
 
     this.heartbeatTimer = setInterval(() => {
-      this.heartbeat().catch((error) => {
+      return this.heartbeat().catch((error) => {
         this.noteError(error);
         if (error instanceof PairingError && error.code === "invalid_key") {
           this.running = false;
@@ -463,8 +508,17 @@ export class PairingDaemon {
     await this.stop();
   }
 
+  async readStateForHeartbeat() {
+    try {
+      return await this.readState();
+    } catch (error) {
+      this.log("local state unavailable", error instanceof Error ? error.message : error);
+      return undefined;
+    }
+  }
+
   async heartbeat() {
-    const state = await this.readState();
+    const state = await this.readStateForHeartbeat();
     await this.pushState(state);
     this.publish({
       phase: "connected",
@@ -484,12 +538,15 @@ export class PairingDaemon {
       await this.executeOrder(order);
       activity = true;
     }
+    const held = Boolean(pulled.held) && this.longPollSupported === true;
     this.orderDelay = nextDelay({
       previous: this.orderDelay,
       hadActivity: activity,
       errored: false,
+      succeeded: true,
+      held,
     });
-    return { held: Boolean(pulled.held) && this.longPollSupported === true, activity };
+    return { held, activity };
   }
 
   async stop() {

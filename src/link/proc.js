@@ -53,12 +53,20 @@ export function isPidAlive(pid) {
   }
 }
 
-export function formatStatus(status, alive) {
+export function formatStatus(status, alive, versions = {}) {
+  const runner = versions.runnerVersion || status?.runnerVersion || "";
+  const install =
+    versions.installVersion !== undefined ? versions.installVersion : (status?.version ?? null);
+  const versionLines = [
+    `runner_version: ${runner}`,
+    `version: ${install == null || install === "" ? "null" : install}`,
+  ];
   if (!status || !alive) {
-    if (status?.phase === "error" && status.lastError) {
-      return `tfn-link: stopped\n${status.lastError}`;
-    }
-    return "tfn-link: stopped";
+    const head =
+      status?.phase === "error" && status.lastError
+        ? `tfn-link: stopped\n${status.lastError}`
+        : "tfn-link: stopped";
+    return [head, ...versionLines].join("\n");
   }
   const lines = [
     "tfn-link: running",
@@ -66,6 +74,7 @@ export function formatStatus(status, alive) {
     `relay: ${status.relayUrl || ""}`,
     `toc: ${status.tocUrl || ""}`,
     `connected: ${status.connected ? "yes" : "no"}`,
+    ...versionLines,
   ];
   if (status.lastHeartbeatAt) {
     const age = Math.max(0, Math.round((Date.now() - Date.parse(status.lastHeartbeatAt)) / 1000));
@@ -91,9 +100,16 @@ function tail(file, lines = 20) {
 }
 
 export function linkChildArgs(options) {
-  const args = ["--key", options.key, "--relay-url", options.relayUrl, "--toc-url", options.tocUrl];
+  const args = ["--relay-url", options.relayUrl, "--toc-url", options.tocUrl];
   if (options.debug) args.push("--debug");
   return args;
+}
+
+/** Child environment. The pairing key is TFN_LINK_KEY, never an argv flag. */
+export function linkChildEnv(options, env = process.env, dir = stateDir(env)) {
+  const childEnv = { ...env, TFN_LINK_HOME: dir };
+  if (options && options.key) childEnv.TFN_LINK_KEY = options.key;
+  return childEnv;
 }
 
 /**
@@ -117,7 +133,7 @@ export async function spawnBackground({ options, env = process.env, waitMs = 40_
   const child = spawn(process.execPath, [binPath(), "link", "--foreground", ...linkChildArgs(options)], {
     detached: true,
     stdio: ["ignore", fd, fd],
-    env: { ...env, TFN_LINK_HOME: dir },
+    env: linkChildEnv(options, env, dir),
   });
   child.unref();
   closeSync(fd);
