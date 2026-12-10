@@ -1,121 +1,123 @@
-# Task Force Null Runner
+# Task Force Null linker
 
-Local squad pairing daemon and `tfn link` CLI for [Task Force Null Mission Control](https://github.com/ValoLoco/task-force-mission-control).
+Pair a local squad, or a squad on a Grok Bot box, with [Mission Control](https://task-force-null.buenatura.org). Outbound HTTPS only.
 
-Connect your local TFN squad to Mission Control in **10 seconds** — no tunnels, no port forwarding, no DNS configuration.
+The binary is `tfn-link`. The main `tfn` command stays with [ValoLoco/task-force-null](https://github.com/ValoLoco/task-force-null). When that CLI is installed, `tfn link` runs this linker. When it is absent, `tfn-link` works alone.
 
-## Quick Start
+## Connect
 
-### Option 1: Global Install (Recommended)
+Copy the pairing key from Mission Control (Settings, Connect Squad). Paste one command.
+
+### Local squad (Linux or macOS)
 
 ```bash
-npm install -g task-force-null-runner
-tfn link --key tfn_live_xxxxxxxxxxxxxxxxxxxx
+npx github:ValoLoco/task-force-null-runner link --key tfn_live_xxxxxxxxxxxxxxxxxxxx
 ```
 
-### Option 2: Zero-Install Fallback
+Or the site one-liner:
 
 ```bash
 curl -fsSL https://task-force-null.buenatura.org/link.sh | bash -s -- --key tfn_live_xxxxxxxxxxxxxxxxxxxx
 ```
 
-### Option 3: Local Development
+Nothing is published to npm. `npx` installs from GitHub. The command returns when Mission Control can show Connected. The linker keeps running in the background.
+
+### Grok Bot box
+
+Same two steps on the headless box (SSH is enough). The linker uses outbound HTTPS only.
 
 ```bash
-git clone https://github.com/ValoLoco/task-force-null-runner.git
-cd task-force-null-runner
-npm install
-node bin/tfn.js link --key tfn_live_xxxxxxxxxxxxxxxxxxxx
+npx github:ValoLoco/task-force-null-runner link --key tfn_live_xxxxxxxxxxxxxxxxxxxx
 ```
 
-## How It Works
+Start the local squad first so `http://127.0.0.1:8765/api/chat` answers. On a machine that has the main CLI, the linker runs `tfn toc --web` for you when that port is quiet.
 
-```
-┌─────────────────────┐     HTTPS (outbound)      ┌──────────────────────┐
-│   Your Local Squad  │ ────────────────────────► │  Mission Control     │
-│                     │                            │  (task-force-null.   │
-│  • TOC on :8765     │ ◄──────────────────────── │   buenatura.org)     │
-│  • 3s polling       │   Orders + Results         │                      │
-└─────────────────────┘                            └──────────────────────┘
-```
-
-1. **Auto-starts TOC** — Checks `http://127.0.0.1:8765`; runs `tfn toc --web` if needed
-2. **Pushes state** — Every 3s: `GET /api/state` → `POST /api/v1/cloud/squad/push`
-3. **Pulls orders** — `GET /api/v1/cloud/squad/orders` → executes via local `POST /api/chat`
-4. **Reports results** — `POST /api/v1/cloud/squad/orders/:id/result`
-
-## CLI Reference
+## Status and stop
 
 ```bash
-tfn link --key <key> [options]
-
-Options:
-  -k, --key <key>           Pairing key from Mission Control (required)
-  -u, --relay-url <url>     Mission Control URL (default: https://task-force-null.buenatura.org)
-  -t, --toc-url <url>       Local TOC URL (default: http://127.0.0.1:8765)
-  -d, --debug               Enable debug logging
-  -h, --help                Show help
+tfn-link status
+tfn-link stop
 ```
 
-### Environment Variables
+With the main CLI hook: `tfn link status` and `tfn link stop`.
 
-| Variable | Description | Default |
-|----------|-------------|---------|
-| `TFN_RUNNER_DIR` | Installation directory for zero-install mode | `~/.tfn-runner` |
+Logs and the pid live in `~/.tfn-link/`. The status file stores the relay URL and the last heartbeat. It does not store the pairing key.
 
-## Architecture
+## Main CLI hook
 
-### PairingDaemon (`src/link/daemon.js`)
+`scripts/tfn` in ValoLoco/task-force-null should dispatch unknown commands to `tfn-<name>` on `PATH`, the same way git runs `git-foo`.
 
-Core class handling the 3-second polling loop:
+```bash
+*)
+  if command -v "tfn-${cmd}" >/dev/null 2>&1; then
+    exec "tfn-${cmd}" "$@"
+  fi
+  err "Unknown command: $cmd"
+  usage
+  ;;
+```
 
-- **TOC Management** — Auto-starts/monitors local TOC process
-- **State Push** — Serializes full TOC state to relay with Bearer auth
-- **Order Polling** — Long-polls for pending directives with acknowledgment
-- **Order Execution** — Forwards to local TOC `/api/chat`, captures response
-- **Result Callback** — Reports execution status back to relay
-- **Resilience** — Exponential backoff reconnect, graceful SIGINT/SIGTERM
+`tfn link --key <KEY>` runs `tfn-link --key <KEY>`. Details and a `link` arm with an install hint: [docs/tfn-hook.md](docs/tfn-hook.md).
 
-### Security
+These are the same command:
 
-- **Pairing Key Auth** — All relay endpoints require `Authorization: Bearer tfn_live_...`
-- **No Secrets in Browser** — API keys never leave your machine
-- **Outbound Only** — No inbound ports, no Cloudflare tunnels, no ngrok
+```bash
+tfn link --key tfn_live_xxx
+tfn-link --key tfn_live_xxx
+tfn-link link --key tfn_live_xxx
+npx github:ValoLoco/task-force-null-runner link --key tfn_live_xxx
+```
 
-## Deployment
+## What it does
 
-### Mission Control Setup
+1. Checks the local squad at `http://127.0.0.1:8765`. Starts `tfn toc --web` only when the main CLI is on `PATH` and nothing is listening.
+2. Pushes a heartbeat immediately, then about every 4 seconds, so the site can show Connected within seconds.
+3. Pulls orders. Sends `?wait=` when the server holds the request. If the server rejects `wait` or answers immediately, it falls back to plain polling.
+4. After an order, polls again quickly (about half a second). While idle, the gap doubles up to 15 seconds.
+5. Posts each directive to local `/api/chat`, then reports the result to Mission Control.
 
-1. Go to Mission Control → Settings → **Connect Squad** → **1-Click Local Squad**
-2. Copy your `tfn link --key tfn_live_...` command
-3. Run it on any machine with your TFN squad
+```
+squad on this machine  --HTTPS outbound-->  task-force-null.buenatura.org
+   /api/state  /api/chat                     heartbeat, orders, results
+```
 
-### Grok Bot (Cloud)
+## Errors
 
-For headless Grok-powered squads, see [`tfn-grok-bot`](https://github.com/ValoLoco/tfn-grok-bot).
+| What you see | What to do |
+| --- | --- |
+| Pairing key was rejected (HTTP 401 or 403) | Copy a new key from Mission Control and run the command again. |
+| Mission Control is unreachable | Check outbound HTTPS and the relay host. |
+| Local squad chat is not running at `.../api/chat` | Start TOC (`tfn toc --web`) or the Grok Bot, or pass `--toc-url`. |
+| Task Force Null CLI was not found | Install [task-force-null](https://github.com/ValoLoco/task-force-null), or start the squad yourself. |
+
+## Commands
+
+```bash
+tfn-link link --key <key> [--relay-url URL] [--toc-url URL] [--debug] [--foreground]
+tfn-link status
+tfn-link stop
+```
+
+`--foreground` keeps the process in the terminal. The default detaches.
+
+| Variable | Role |
+| --- | --- |
+| `TFN_LINK_HOME` | Pid, status, and log directory. Default `~/.tfn-link`. |
+| `TFN_RUNNER_DIR` | Checkout used by `scripts/link.sh` instead of `npx`. |
+| `TFN_NO_BROWSER` | Set to `1` when this linker starts `tfn toc --web`. |
 
 ## Development
 
 ```bash
-# Install deps
 npm install
-
-# Run tests
 npm test
-
-# Lint
-npm run lint
-
-# Manual test
-node bin/tfn.js link --help
+node bin/tfn-link.js --help
 ```
 
-## Related Repos
+## Related
 
-- [task-force-mission-control](https://github.com/ValoLoco/task-force-mission-control) — Web dashboard & relay API
-- [tfn-grok-bot](https://github.com/ValoLoco/tfn-grok-bot) — Standalone Grok bot runner
-- [task-force-null](https://github.com/ValoLoco/task-force-null) — Core TFN framework
+- [task-force-null](https://github.com/ValoLoco/task-force-null): main CLI and local squad
+- [task-force-mission-control](https://github.com/ValoLoco/task-force-mission-control): dashboard and relay
+- [tfn-grok-bot](https://github.com/ValoLoco/tfn-grok-bot): Grok-backed squad
 
-## License
-
-MIT — See [LICENSE](LICENSE) for details.
+MIT
