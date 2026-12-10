@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import http from "node:http";
 import test from "node:test";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { HEARTBEAT_MS } from "./backoff.js";
@@ -404,6 +404,8 @@ test("heartbeat runs every 4s and still pushes when local state is down", async 
         });
         return mockJson(200, { ok: true, pending_orders_count: 0 });
       }
+      if (target.includes("/squad/memory")) return mockJson(200, { reads: [] });
+      if (target.includes("/squad/brain")) return mockJson(200, { ok: true, upserted: 0, pruned: 0 });
       throw new Error(`unexpected ${target}`);
     },
   });
@@ -444,4 +446,150 @@ test("heartbeat runs every 4s and still pushes when local state is down", async 
     globalThis.clearInterval = originalClear;
     daemon.running = false;
   }
+});
+
+function installTree() {
+  const root = mkdtempSync(path.join(tmpdir(), "tfn-link-brain-"));
+  mkdirSync(path.join(root, "brain", "playbooks"), { recursive: true });
+  mkdirSync(path.join(root, "missions", "web"), { recursive: true });
+  mkdirSync(path.join(root, "memory", "operators"), { recursive: true });
+  mkdirSync(path.join(root, "wiki", "decisions"), { recursive: true });
+  writeFileSync(path.join(root, "brain", "doctrine.md"), "doctrine\n");
+  writeFileSync(path.join(root, "brain", "playbooks", "intel.md"), "playbook\n");
+  writeFileSync(path.join(root, "missions", "web", "board.md"), "board\n");
+  writeFileSync(path.join(root, "missions", "web", "intel.md"), "not a board\n");
+  writeFileSync(path.join(root, "missions", "web", "mission.md"), "not a board\n");
+  writeFileSync(path.join(root, "wiki", "decisions", "keep-local.md"), "keep\n");
+  writeFileSync(path.join(root, "memory", "operators", "lead.md"), "lead body");
+  writeFileSync(path.join(root, "brain", "notes.json"), "{}\n");
+  return root;
+}
+
+test("brain push sends the allowlisted set with prune and ignores the heartbeat", async () => {
+  const root = installTree();
+  const pairingKey = `tfn_${"b".repeat(36)}`;
+  const calls = [];
+  const daemon = new PairingDaemon({
+    pairingKey,
+    relayUrl: "http://relay.test",
+    tocUrl: "http://toc.test",
+    tfnRoot: root,
+    installVersion: "vtest",
+    fetchImpl: async (url, opts = {}) => {
+      calls.push({ url: String(url), body: opts.body ? JSON.parse(opts.body) : null, authorization: opts.headers?.Authorization });
+      if (String(url).includes("/api/state")) return mockJson(200, { mission: "web" });
+      return mockJson(200, { ok: true });
+    },
+  });
+
+  await daemon.pushBrain();
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url, "http://relay.test/api/v1/cloud/squad/brain");
+  assert.equal(calls[0].authorization, `Bearer ${pairingKey}`);
+  assert.equal(calls[0].body.prune, true);
+  assert.deepEqual(
+    calls[0].body.files.map((file) => file.path),
+    ["brain/doctrine.md", "brain/playbooks/intel.md", "missions/web/board.md"],
+  );
+  assert.equal(calls[0].body.files[0].content, "doctrine\n");
+
+  await daemon.heartbeat();
+  assert.equal(calls.filter((call) => call.url.includes("/squad/brain")).length, 1);
+});
+
+test("brain file changes debounce to one prune push", async () => {
+  const root = installTree();
+  const posts = [];
+  let queued = null;
+  const daemon = new PairingDaemon({
+    pairingKey: `tfn_${"c".repeat(36)}`,
+    relayUrl: "http://relay.test",
+    tocUrl: "http://toc.test",
+    tfnRoot: root,
+    installVersion: "vtest",
+    brainDebounceMs: 3000,
+    schedule: (fn, ms) => {
+      queued = { fn, ms };
+      return { unref() {} };
+    },
+    clearSchedule: () => {
+      queued = null;
+    },
+    fetchImpl: async (url, opts = {}) => {
+      posts.push(JSON.parse(opts.body));
+      return mockJson(200, { ok: true });
+    },
+  });
+
+  daemon.scheduleBrainPush();
+  const first = queued;
+  daemon.scheduleBrainPush();
+  assert.equal(queued.ms, 3000);
+  assert.equal(first === queued, false);
+  assert.equal(posts.length, 0);
+  await queued.fn();
+  await daemon.brainPushPromise;
+  assert.equal(posts.length, 1);
+  assert.equal(posts[0].prune, true);
+  assert.equal(posts[0].files.some((file) => file.path.startsWith("wiki/")), false);
+  assert.equal(posts[0].files.some((file) => file.path.includes("..")), false);
+});
+
+test("memory relay returns the file body or missing, and backs off like orders", async () => {
+  const root = installTree();
+  symlinkSync(path.join(root, "wiki", "decisions", "keep-local.md"), path.join(root, "brain", "leak.md"));
+  const pairingKey = `tfn_${"d".repeat(36)}`;
+  const answers = [];
+  let polls = 0;
+  const daemon = new PairingDaemon({
+    pairingKey,
+    relayUrl: "http://relay.test",
+    tocUrl: "http://toc.test",
+    tfnRoot: root,
+    installVersion: "vtest",
+    probeMs: 1_000,
+    fetchImpl: async (url, opts = {}) => {
+      const target = String(url);
+      if (opts.method === "POST" && target.includes("/squad/memory/")) {
+        answers.push({ id: decodeURIComponent(target.split("/").pop()), body: JSON.parse(opts.body), authorization: opts.headers.Authorization });
+        return mockJson(200, { ok: true });
+      }
+      polls += 1;
+      assert.equal(new URL(target).searchParams.get("wait"), "15");
+      assert.equal(opts.headers.Authorization, `Bearer ${pairingKey}`);
+      return mockJson(200, {
+        reads: [
+          { id: "ok", kind: "file", scope: "operators", path: "memory/operators/lead.md" },
+          { id: "gone", kind: "file", scope: "operators", path: "memory/operators/command.md" },
+          { id: "dot", kind: "file", scope: "wiki", path: "wiki/../secret.md" },
+          { id: "abs", kind: "file", scope: "wiki", path: "/etc/passwd" },
+          { id: "wiki", kind: "file", scope: "wiki", path: "wiki/decisions/keep-local.md" },
+          { id: "list", kind: "list", scope: "wiki", path: null },
+        ],
+      });
+    },
+  });
+
+  const cycle = await daemon.pullMemoryOnce();
+  assert.equal(polls, 1);
+  assert.equal(cycle.activity, true);
+  assert.equal(daemon.memoryDelay, 500);
+  const byId = Object.fromEntries(answers.map((item) => [item.id, item.body]));
+  assert.deepEqual(byId.ok, { content: "lead body" });
+  assert.deepEqual(byId.gone, { missing: true });
+  assert.deepEqual(byId.dot, { missing: true });
+  assert.deepEqual(byId.abs, { missing: true });
+  assert.deepEqual(byId.wiki, { content: "keep\n" });
+  assert.deepEqual(byId.list, { entries: [{ path: "wiki/decisions/keep-local.md", label: "Keep local" }] });
+  assert.equal(answers.every((item) => item.authorization === `Bearer ${pairingKey}`), true);
+
+  daemon.fetchImpl = async () => {
+    const error = new Error("connect ECONNREFUSED");
+    error.code = "ECONNREFUSED";
+    throw error;
+  };
+  await assert.rejects(() => daemon.pullMemoryOnce(), /unreachable/);
+  assert.equal(daemon.memoryDelay, 2000);
+  await assert.rejects(() => daemon.pullMemoryOnce(), /unreachable/);
+  assert.equal(daemon.memoryDelay, 4000);
 });

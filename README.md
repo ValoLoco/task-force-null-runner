@@ -84,6 +84,8 @@ printf '%s\n' 'tfn_<hex>' | tfn-link link
 3. Pulls orders with `orders?wait=15` (the server hold). If the server rejects `wait` or answers immediately, it falls back to plain polling.
 4. After an order, or a poll the server held, the next plain poll waits about half a second. While idle plain polls continue, that gap doubles up to 15 seconds. A successful poll also clears error backoff.
 5. Posts each directive to local `/api/chat`, then reports the result to Mission Control.
+6. Posts the allowlisted brain files (`brain/*.md`, `brain/playbooks/*.md`, `missions/*/board.md`) to `/api/v1/cloud/squad/brain` once at startup and again a few seconds after one of those files changes. The body is the full set with `prune: true`. Wiki and operator memory stay off that push.
+7. Long-polls `/api/v1/cloud/squad/memory?wait=15` and answers each read from the install root. Operator memory is the six `memory/operators/<slug>.md` files. Wiki pages are `wiki/**/*.md`. A missing or disallowed path is `{ "missing": true }`. Errors back off the same way as orders.
 
 Heartbeat body. `version` is the install `VERSION` file, or `null` when it is missing. `state` is left out when the local squad did not answer. `runner_version` is this package's version.
 

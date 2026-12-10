@@ -1,3 +1,5 @@
+import { watch, statSync } from "fs";
+import path from "path";
 import { nextDelay, waitSeconds, HEARTBEAT_MS, FAST_MS } from "./backoff.js";
 import {
   PairingError,
@@ -10,6 +12,7 @@ import {
 import { ensureLocalSquad, findMainCli } from "./toc.js";
 import { writeStatus, logPath } from "./proc.js";
 import { RUNNER_VERSION, readInstallVersion, tfnRootFromCli } from "./version.js";
+import { BRAIN_DEBOUNCE_MS, collectBrainFiles, memoryAnswer } from "./files.js";
 
 function stripSlash(url) {
   return String(url || "").replace(/\/$/, "");
@@ -33,6 +36,19 @@ function ordersFromBody(body) {
   return [];
 }
 
+function combineSignals(signals) {
+  const controller = new AbortController();
+  for (const signal of signals) {
+    if (!signal) continue;
+    if (signal.aborted) {
+      controller.abort(signal.reason);
+      return controller.signal;
+    }
+    signal.addEventListener("abort", () => controller.abort(signal.reason), { once: true });
+  }
+  return controller.signal;
+}
+
 export class PairingDaemon {
   constructor({
     pairingKey,
@@ -49,6 +65,9 @@ export class PairingDaemon {
     probeMs = 400,
     installVersion,
     tfnRoot = null,
+    brainDebounceMs = BRAIN_DEBOUNCE_MS,
+    schedule = setTimeout,
+    clearSchedule = clearTimeout,
   } = {}) {
     this.pairingKey = pairingKey;
     this.relayUrl = stripSlash(relayUrl);
@@ -70,12 +89,19 @@ export class PairingDaemon {
     this.running = false;
     this.fatal = false;
     this.orderDelay = FAST_MS;
+    this.memoryDelay = FAST_MS;
+    this.brainDebounceMs = brainDebounceMs;
+    this.schedule = schedule;
+    this.clearSchedule = clearSchedule;
     this.seen = new Set();
     this.lastState = null;
     this.lastHeartbeatAt = null;
     this.tocChild = null;
     this.spawnedToc = false;
     this.heartbeatTimer = null;
+    this.brainTimer = null;
+    this.brainWatchers = [];
+    this.memoryAbort = new AbortController();
   }
 
   log(...args) {
@@ -482,6 +508,10 @@ export class PairingDaemon {
     }, HEARTBEAT_MS);
     if (typeof this.heartbeatTimer.unref === "function") this.heartbeatTimer.unref();
 
+    const brainReady = this.pushBrain().catch((error) => this.noteBrainError(error));
+    this.startBrainWatch();
+    const memoryLoop = this.runMemoryLoop();
+
     while (this.running) {
       let held = false;
       try {
@@ -506,6 +536,8 @@ export class PairingDaemon {
       if (!held) await this.sleep(this.orderDelay);
     }
     await this.stop();
+    await memoryLoop;
+    await brainReady;
   }
 
   async readStateForHeartbeat() {
@@ -549,10 +581,180 @@ export class PairingDaemon {
     return { held, activity };
   }
 
+  noteBrainError(error) {
+    if (error instanceof PairingError && error.code === "invalid_key") {
+      this.running = false;
+      this.noteError(error);
+      return;
+    }
+    this.log("brain push failed", error instanceof Error ? error.message : error);
+  }
+
+  /** Full allowlisted set, once at startup and again after a debounced change. */
+  async pushBrain() {
+    const root = this.resolveTfnRoot();
+    if (!root) return { skipped: true };
+    const files = collectBrainFiles(root);
+    const response = await this.fetchImpl(`${this.relayUrl}/api/v1/cloud/squad/brain`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${this.pairingKey}`,
+      },
+      body: JSON.stringify({ files, prune: true }),
+      signal: AbortSignal.timeout(20_000),
+    });
+    if (response.status === 401 || response.status === 403) {
+      throw new PairingError("invalid_key", invalidKeyMessage(response.status));
+    }
+    if (!response.ok) {
+      throw new PairingError("unreachable", unreachableMessage(this.relayUrl));
+    }
+    return response.json().catch(() => ({}));
+  }
+
+  scheduleBrainPush() {
+    if (this.brainTimer) this.clearSchedule(this.brainTimer);
+    this.brainTimer = this.schedule(() => {
+      this.brainTimer = null;
+      this.brainPushPromise = this.pushBrain().catch((error) => this.noteBrainError(error));
+    }, this.brainDebounceMs);
+    if (this.brainTimer && typeof this.brainTimer.unref === "function") this.brainTimer.unref();
+  }
+
+  startBrainWatch() {
+    const root = this.resolveTfnRoot();
+    if (!root) return;
+    for (const name of ["brain", "missions"]) {
+      const dir = path.join(root, name);
+      try {
+        if (!statSync(dir).isDirectory()) continue;
+        const watcher = watch(dir, { recursive: true }, () => this.scheduleBrainPush());
+        if (typeof watcher.unref === "function") watcher.unref();
+        this.brainWatchers.push(watcher);
+      } catch {
+        // The directory may not exist yet. The startup push still runs.
+      }
+    }
+  }
+
+  async runMemoryLoop() {
+    while (this.running) {
+      let held = false;
+      try {
+        const cycle = await this.pullMemoryOnce();
+        held = cycle.held;
+      } catch (error) {
+        if (!this.running) break;
+        this.noteError(error);
+        if (error instanceof PairingError && error.code === "invalid_key") {
+          this.running = false;
+          break;
+        }
+      }
+      if (!this.running) break;
+      if (!held) await this.sleep(this.memoryDelay);
+    }
+  }
+
+  async pullMemoryOnce() {
+    try {
+      const cycle = await this.pullMemory();
+      this.memoryDelay = nextDelay({
+        previous: this.memoryDelay,
+        hadActivity: cycle.activity,
+        errored: false,
+        succeeded: true,
+        held: cycle.held,
+      });
+      return cycle;
+    } catch (error) {
+      this.memoryDelay = nextDelay({ previous: this.memoryDelay, errored: true });
+      throw error;
+    }
+  }
+
+  async pullMemory() {
+    const seconds = waitSeconds();
+    const url = `${this.relayUrl}/api/v1/cloud/squad/memory?wait=${seconds}`;
+    const started = Date.now();
+    let response;
+    try {
+      response = await this.fetchImpl(url, {
+        headers: { Authorization: `Bearer ${this.pairingKey}` },
+        signal: combineSignals([
+          AbortSignal.timeout((seconds + 5) * 1000),
+          this.memoryAbort.signal,
+        ]),
+      });
+    } catch (error) {
+      if (!this.running && this.memoryAbort.signal.aborted) {
+        return { held: false, activity: false };
+      }
+      if (isTimeoutError(error)) return { held: true, activity: false };
+      if (isNetworkError(error)) throw new PairingError("unreachable", unreachableMessage(this.relayUrl));
+      throw error;
+    }
+    if (response.status === 401 || response.status === 403) {
+      throw new PairingError("invalid_key", invalidKeyMessage(response.status));
+    }
+    if (!response.ok) {
+      throw new PairingError("unreachable", unreachableMessage(this.relayUrl));
+    }
+    const body = await response.json().catch(() => ({}));
+    const reads = body && Array.isArray(body.reads) ? body.reads : [];
+    let activity = false;
+    for (const read of reads) {
+      if (!read || typeof read.id !== "string" || !read.id) continue;
+      const answer = memoryAnswer(this.resolveTfnRoot(), read);
+      await this.postMemoryAnswer(read.id, answer);
+      activity = true;
+    }
+    const elapsed = Date.now() - started;
+    const held = reads.length === 0 ? elapsed >= this.probeMs : false;
+    return { held, activity };
+  }
+
+  async postMemoryAnswer(id, answer) {
+    const response = await this.fetchImpl(
+      `${this.relayUrl}/api/v1/cloud/squad/memory/${encodeURIComponent(id)}`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${this.pairingKey}`,
+        },
+        body: JSON.stringify(answer),
+        signal: AbortSignal.timeout(20_000),
+      },
+    );
+    if (response.status === 401 || response.status === 403) {
+      throw new PairingError("invalid_key", invalidKeyMessage(response.status));
+    }
+    if (response.status === 404) {
+      this.log("memory read is not waiting", id);
+      return;
+    }
+    if (!response.ok) {
+      throw new PairingError("unreachable", unreachableMessage(this.relayUrl));
+    }
+  }
+
   async stop() {
     this.running = false;
     if (this.heartbeatTimer) clearInterval(this.heartbeatTimer);
     this.heartbeatTimer = null;
+    if (this.brainTimer) this.clearSchedule(this.brainTimer);
+    this.brainTimer = null;
+    for (const watcher of this.brainWatchers) {
+      try {
+        watcher.close();
+      } catch {
+        // The watch may already be closed.
+      }
+    }
+    this.brainWatchers = [];
+    if (this.memoryAbort && !this.memoryAbort.signal.aborted) this.memoryAbort.abort();
     if (this.spawnedToc && this.tocChild && typeof this.tocChild.kill === "function") {
       try {
         this.tocChild.kill("SIGTERM");
