@@ -9,7 +9,7 @@
   "scripts": {
     "link": "node bin/tfn-link.js link",
     "test": "node --test src/link/*.test.js",
-    "lint": "eslint . --ext .js"
+    "lint": "eslint ."
   },
   "keywords": [
     "task-force-null",
