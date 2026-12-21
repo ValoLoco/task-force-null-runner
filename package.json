@@ -1,19 +1,19 @@
 {
   "name": "task-force-null-runner",
-  "version": "0.1.0",
-  "description": "TFN Runner - Local squad pairing daemon and `tfn link` CLI for Task Force Null Mission Control",
+  "version": "0.2.0",
+  "description": "TFN linker. Pair a local or Grok Bot squad with Task Force Null Mission Control. Binary name: tfn-link.",
   "type": "module",
   "bin": {
-    "tfn": "./bin/tfn.js"
+    "tfn-link": "./bin/tfn-link.js"
   },
   "scripts": {
-    "link": "node bin/tfn.js link",
-    "test": "node --test src/**/*.test.js",
-    "lint": "eslint . --ext .js"
+    "link": "node bin/tfn-link.js link",
+    "test": "node --test src/link/*.test.js",
+    "lint": "eslint ."
   },
   "keywords": [
     "task-force-null",
-    "tfn",
+    "tfn-link",
     "mission-control",
     "pairing",
     "daemon",
